@@ -68,6 +68,8 @@ export interface SessionSnapshot {
 	screenshotLimits?: ScreenshotLimits;
 	/** The session's eval has the computer prelude: notices may name `computer.window(id)`. */
 	computerWindows?: boolean;
+	/** Vibe Explorer relayOnly sandbox: force screenshot/PDF/diff writes to temporary files and reject explicit paths. */
+	sandboxed?: boolean;
 }
 
 /**
@@ -117,6 +119,8 @@ interface WorkerInitCommon {
 	initScripts?: string[];
 	/** Absolute directory enabled for completed downloads. */
 	downloadsPath?: string;
+	/** Deny downloads initiated by this relay tab (`Page.setDownloadBehavior` deny). */
+	denyDownloads?: boolean;
 	/** Explicit tab user agent applied during worker initialization. */
 	userAgent?: string;
 	/** Ignore invalid HTTPS certificates for this page. */

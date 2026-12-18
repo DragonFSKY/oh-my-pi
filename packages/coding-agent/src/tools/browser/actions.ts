@@ -47,11 +47,13 @@ import {
 	cancelIdleCloseForOwner,
 	claimTabName,
 	getTab,
+	isRelayOwnedTab,
 	listTabs,
 	releaseAllTabs,
 	releaseTabsForOwner,
 	releaseIdleTabsForOwner,
 	releaseTab,
+	relayOnlyTabOwnershipError,
 	runInTab,
 	sameAllowedDomains,
 	type TabOpener,
@@ -289,28 +291,11 @@ function relayOnlyOwnerId(session: ToolSession): string {
 	return ownerId;
 }
 
-function isRelayOwnedTab(tab: TabSession, ownerId: string): boolean {
-	return (
-		tab.state === "alive" &&
-		tab.ownerSessionId === ownerId &&
-		tab.kindTag === "relay" &&
-		tab.persist !== true &&
-		tab.backend === "worker" &&
-		tab.ownsPage
-	);
-}
-
 function relayOwnedTabs(ownerId: string) {
 	return listTabs().filter(tabInfo => {
 		const tab = getTab(tabInfo.name);
 		return tab !== undefined && isRelayOwnedTab(tab, ownerId);
 	});
-}
-
-function relayOnlyTabError(name: string, verb: string): ToolError {
-	return new ToolError(
-		`vibe_browser may only ${verb} tab ${JSON.stringify(name)} that this session opened itself through the Chrome relay; it never borrows existing user or parent tabs.`,
-	);
 }
 
 function relayOnlyKindError(kind: BrowserKind): ToolError {
@@ -383,10 +368,10 @@ function validateRelayOnlyRequest(session: ToolSession, params: BrowserParams): 
 	if (params.action === "open") {
 		if (params.url !== undefined) assertVibeBrowserHttpUrl(params.url, "open url");
 		const held = getTab(name);
-		if (held && !isRelayOwnedTab(held, ownerId)) throw relayOnlyTabError(name, "reuse");
+		if (held && !isRelayOwnedTab(held, ownerId)) throw relayOnlyTabOwnershipError(name, "reuse");
 	} else if (params.action === "close") {
 		const held = getTab(name);
-		if (held && !isRelayOwnedTab(held, ownerId)) throw relayOnlyTabError(name, "close");
+		if (held && !isRelayOwnedTab(held, ownerId)) throw relayOnlyTabOwnershipError(name, "close");
 	} else if (params.action === "call") {
 		const held = getTab(name);
 		if (!held) {
@@ -394,7 +379,7 @@ function validateRelayOnlyRequest(session: ToolSession, params: BrowserParams): 
 				`vibe_browser can only call a tab it opened itself through the Chrome relay; tab ${JSON.stringify(name)} is not open. Use action "open" first.`,
 			);
 		}
-		if (!isRelayOwnedTab(held, ownerId)) throw relayOnlyTabError(name, "call");
+		if (!isRelayOwnedTab(held, ownerId)) throw relayOnlyTabOwnershipError(name, "call");
 		validateVibeBrowserChain(params.chain);
 	}
 	return ownerId;
@@ -442,9 +427,9 @@ export async function invokeBrowser(
 
 		switch (parsed.action) {
 			case "open":
-				return await openBrowser(session, name, parsed, details, timeoutMs, context.signal, relayOnly);
+				return await openBrowser(session, name, parsed, details, timeoutMs, context.signal, relayOwner);
 			case "close":
-				return await closeBrowser(session, name, parsed, details, timeoutMs, context.signal);
+				return await closeBrowser(session, name, parsed, details, timeoutMs, context.signal, relayOwner);
 			case "tabs":
 				details.value = relayOwner === undefined ? listTabs() : relayOwnedTabs(relayOwner);
 				return toolResult(details).done();
@@ -463,7 +448,7 @@ export async function invokeBrowser(
 				return await allowDownloads(session, parsed, details, timeoutMs, context.signal);
 			case "run":
 			case "call":
-				return await runBrowser(session, name, parsed, details, timeoutMs, context);
+				return await runBrowser(session, name, parsed, details, timeoutMs, context, relayOwner);
 			case "act": {
 				if (parsed.intent === undefined) throw new ToolError("tab.act() needs an intent");
 				assertActEnabled(session, "tab.act");
@@ -557,13 +542,14 @@ async function openBrowser(
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
 	signal?: AbortSignal,
-	relayOnly = false,
+	relayOwnerId?: string,
 ): Promise<AgentToolResult<unknown>> {
+	const relayOnly = relayOwnerId !== undefined;
 	const opener = tabOpener(session);
-	const ownerId = relayOnly ? relayOnlyOwnerId(session) : undefined;
+	const ownerId = relayOwnerId ?? (relayOnly ? relayOnlyOwnerId(session) : undefined);
 	const held = getTab(name);
 	if (held && ownerId !== undefined && !isRelayOwnedTab(held, ownerId)) {
-		throw relayOnlyTabError(name, "reuse");
+		throw relayOnlyTabOwnershipError(name, "reuse");
 	}
 	// Another agent's tab under the name is refused before an engine is installed or a browser discovered, and so is an
 	// ancestor's that the open would close to reopen.
@@ -659,7 +645,18 @@ async function openBrowser(
 		);
 		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
 		try {
-			return await openOnKind(session, opener, name, params, details, kind, remainingMs, notes, signal, relayOnly);
+			return await openOnKind(
+				session,
+				opener,
+				name,
+				params,
+				details,
+				kind,
+				remainingMs,
+				notes,
+				signal,
+				relayOwnerId,
+			);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			let next: BrowserKind;
@@ -840,16 +837,19 @@ async function openOnKind(
 	timeoutMs: number,
 	notes: readonly string[],
 	signal?: AbortSignal,
-	relayOnly = false,
+	relayOwnerId?: string,
 ): Promise<AgentToolResult<unknown>> {
+	const relayOnly = relayOwnerId !== undefined;
 	if (relayOnly && kind.kind !== "relay") throw relayOnlyKindError(kind);
-	const ownerId = relayOnly ? relayOnlyOwnerId(session) : undefined;
+	const ownerId = relayOnly ? relayOwnerId : undefined;
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
 	details.browser = kind.kind;
 
 	const wslRelay = automaticWslRelay(kind, session);
 	const bound = getTab(name);
-	if (bound && ownerId !== undefined && !isRelayOwnedTab(bound, ownerId)) throw relayOnlyTabError(name, "reuse");
+	if (bound && ownerId !== undefined && !isRelayOwnedTab(bound, ownerId)) {
+		throw relayOnlyTabOwnershipError(name, "reuse");
+	}
 	// Another agent's tab is refused here, with the name read: a WSL relay probe below would otherwise advise closing it.
 	if (bound) claimTabName(bound, opener, "reuse");
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
@@ -941,7 +941,13 @@ async function openOnKind(
 			if (recycled) {
 				claimTabName(recycled, opener, "replace");
 				stage = `closing tab ${JSON.stringify(name)} to reopen it`;
-				await untilAborted(openSignal, () => releaseTab(name, { kill: false, timeoutMs }));
+				await untilAborted(openSignal, () =>
+					releaseTab(name, {
+						kill: false,
+						timeoutMs,
+						...(relayOnly ? { relayOnlyOwnerId: ownerId } : {}),
+					}),
+				);
 				stage = `opening tab ${JSON.stringify(name)}`;
 			}
 			result = await untilAborted(openSignal, () =>
@@ -965,6 +971,7 @@ async function openOnKind(
 					// Omitted stays undefined: creation defaults it to false
 					// while reuse by the owner leaves a set value alone.
 					persist: params.persist,
+					...(relayOnly ? { relayOnlyOwnerId: ownerId } : {}),
 				}),
 			);
 		} catch (error) {
@@ -1205,6 +1212,7 @@ async function closeBrowser(
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
 	signal?: AbortSignal,
+	relayOwnerId?: string,
 ): Promise<AgentToolResult<unknown>> {
 	const kill = !!params.kill;
 	if (params.all) {
@@ -1218,7 +1226,9 @@ async function closeBrowser(
 		const text = `Released ${count} managed tab${count === 1 ? "" : "s"}`;
 		return toolResult(details).text(text).done();
 	}
-	const closed = await untilAborted(signal, () => releaseTab(name, { kill, timeoutMs }));
+	const closed = await untilAborted(signal, () =>
+		releaseTab(name, { kill, timeoutMs, ...(relayOwnerId === undefined ? {} : { relayOnlyOwnerId: relayOwnerId }) }),
+	);
 	const text = closed ? `Released managed tab ${JSON.stringify(name)}` : `No tab named ${JSON.stringify(name)}`;
 	return toolResult(details).text(text).done();
 }
@@ -1242,6 +1252,7 @@ async function runBrowser(
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
 	context: EvalPreludeContext,
+	relayOwnerId?: string,
 ): Promise<AgentToolResult<unknown>> {
 	const { signal, print } = context;
 	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
@@ -1268,6 +1279,7 @@ async function runBrowser(
 					session,
 					waitsForDownload: callChain[0]?.method === "waitForDownload",
 					onNotice,
+					...(relayOwnerId === undefined ? {} : { relayOnlyOwnerId: relayOwnerId }),
 				}
 			: {
 					code: code!,
@@ -1275,6 +1287,7 @@ async function runBrowser(
 					signal,
 					session,
 					onNotice,
+					...(relayOwnerId === undefined ? {} : { relayOnlyOwnerId: relayOwnerId }),
 				},
 	);
 

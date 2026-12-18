@@ -408,15 +408,19 @@ export async function emitScreenshot(
 		{ maxWidth: edge, maxHeight: edge, jpegQuality: 70, excludeWebP: session.excludeWebP },
 	);
 	throwIfAborted(signal);
-	const kept = capture.keepCapture === true || capture.path !== undefined || !!session.browserScreenshotDir;
+	if (session.sandboxed && capture.path !== undefined) {
+		throw new ToolError("Screenshot paths are not allowed in this sandboxed browser session.");
+	}
+	const screenshotDir = session.sandboxed ? undefined : session.browserScreenshotDir;
+	const kept = capture.keepCapture === true || capture.path !== undefined || !!screenshotDir;
 	const saved = kept ? capture.bytes : resized.buffer;
 	const mimeType = kept ? capture.mimeType : resized.mimeType;
 	const ext = mimeType === "image/webp" ? "webp" : mimeType === "image/jpeg" ? "jpg" : "png";
 	const dest =
 		capture.path ??
-		(session.browserScreenshotDir
+		(screenshotDir
 			? path.join(
-					session.browserScreenshotDir,
+					screenshotDir,
 					`${capture.inFrame ? "frame-screenshot" : "screenshot"}-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, -1)}.${ext}`,
 				)
 			: path.join(os.tmpdir(), `${capture.inFrame ? "omp-frame-sshots" : "omp-sshots"}-${Snowflake.next()}.${ext}`));
@@ -720,7 +724,7 @@ function comparePixels(before: RgbaPixels, after: RgbaPixels, diff?: Uint8Array)
 
 /** Where `tab.diffScreenshot()` reports: the run's session, displays and saved screenshots. */
 export interface ScreenshotDiffRun {
-	session: Pick<SessionSnapshot, "cwd" | "excludeWebP">;
+	session: Pick<SessionSnapshot, "cwd" | "excludeWebP" | "sandboxed">;
 	output: RunOutput;
 	screenshots: ScreenshotResult[];
 	signal?: AbortSignal;
@@ -736,6 +740,9 @@ export async function emitScreenshotDiff(
 	run: ScreenshotDiffRun,
 	capture: () => Promise<Uint8Array>,
 ): Promise<DiffScreenshotResult> {
+	if (run.session.sandboxed && opts.output !== undefined) {
+		throw new ToolError("Screenshot diff output paths are not allowed in this sandboxed browser session.");
+	}
 	const threshold = screenshotThreshold(opts.threshold);
 	const absoluteBaseline = resolveToCwd(baselinePath, run.session.cwd);
 	const baseline = await untilAborted(run.signal, () => fs.readFile(absoluteBaseline));

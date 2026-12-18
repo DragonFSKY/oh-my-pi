@@ -2370,6 +2370,7 @@ export class WorkerCore {
 			this.#downloads = new DownloadManager(this.#browser, this.#page, this.#targetId, {
 				perTab: !this.#userDriven,
 				relay: this.#relay,
+				denyDownloads: payload.denyDownloads === true,
 				notice: text => this.#notice(text),
 			});
 			await this.#downloads.start(payload.downloadsPath);
@@ -4275,6 +4276,9 @@ export class WorkerCore {
 	}
 
 	async #pdf(session: SessionSnapshot, signal: AbortSignal | undefined, opts: PdfOptions = {}): Promise<string> {
+		if (session.sandboxed && opts.path !== undefined) {
+			throw new ToolError("PDF paths are not allowed in this sandboxed browser session.");
+		}
 		const dest = opts.path
 			? resolveToCwd(opts.path, session.cwd)
 			: path.join(os.tmpdir(), `omp-browser-${Snowflake.next()}.pdf`);

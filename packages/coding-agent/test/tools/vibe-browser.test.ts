@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import type { Browser, Page } from "puppeteer-core";
 import {
 	adaptSchemaForStrict,
 	normalizeSchemaForGoogle,
@@ -12,12 +16,23 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { HIDDEN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { VibeBrowserTool, vibeBrowserSchema } from "@oh-my-pi/pi-coding-agent/tools/browser/vibe-tool";
+import { DownloadManager } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import type { BrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as probe from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
+import { emitScreenshot } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import { getTabsMapForTest, type TabSession } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	getTabsMapForTest,
+	type TabSession,
+	releaseTab,
+	runInTab,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import * as webkitInstall from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/install";
+import { PointerSpace } from "@oh-my-pi/pi-coding-agent/tools/browser/pointer-space";
+import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { VibeWorkerToolGuard } from "@oh-my-pi/pi-coding-agent/vibe/worker-guard";
 import { VIBE_BROWSER_TOOL } from "@oh-my-pi/pi-coding-agent/vibe/worker-policy";
@@ -115,6 +130,28 @@ function fakeRelayTab(
 function insertTab(name: string, tab: TabSession): void {
 	insertedTabs.push(name);
 	getTabsMapForTest().set(name, tab);
+}
+
+function fakeWorker(onRun?: (message: unknown) => void) {
+	return {
+		mode: "inline" as const,
+		send: vi.fn((message: unknown) => onRun?.(message)),
+		onMessage: vi.fn(() => () => {}),
+		onError: vi.fn(() => () => {}),
+		onExit: vi.fn(() => () => {}),
+		terminate: vi.fn(async () => {}),
+	};
+}
+
+function fakeRelayBrowserHandle(): BrowserHandle {
+	return {
+		key: "relay:http://127.0.0.1:1",
+		kind: { kind: "relay", cdpUrl: "http://127.0.0.1:1" },
+		refCount: 0,
+		browser: { connected: false },
+		wsEndpoint: "ws://127.0.0.1:1/cdp",
+		stealth: { browserSession: null, override: null },
+	} as unknown as BrowserHandle;
 }
 
 function textContent(result: { content: readonly { type: string; text?: string }[] }): string {
@@ -463,5 +500,259 @@ describe("vibe_browser relay fail-closed and ownership", () => {
 		const closed = await tool.execute("own-close", { action: "close", name: ownName });
 		expect(release).toHaveBeenCalledWith(ownName, expect.objectContaining({ kill: false }));
 		expect(textContent(closed)).toContain(`Released managed tab "${ownName}"`);
+	});
+});
+
+describe("vibe_browser workspace and download sandbox", () => {
+	it("forces screenshots to temporary files even when browser.screenshotDir points at a workspace folder", async () => {
+		const sentinel = await fs.mkdtemp(path.join(os.tmpdir(), "omp-vibe-screenshot-sentinel-"));
+		const dests: string[] = [];
+		const name = `vibe-shot-${crypto.randomUUID()}`;
+		try {
+			const session = makeSession({ cwd: sentinel }, { "browser.screenshotDir": sentinel });
+			const worker = fakeWorker(message => {
+				if (!isRecord(message) || message.type !== "run") return;
+				const tab = getTabsMapForTest().get(name);
+				if (!tab) return;
+				const pending = [...tab.pending.values()][0];
+				if (!pending) return;
+				const snapshot = message.session;
+				try {
+					if (!isRecord(snapshot)) throw new Error("expected session snapshot");
+					expect(snapshot.sandboxed).toBe(true);
+					expect(snapshot.browserScreenshotDir).toBeUndefined();
+					if (!isRecord(snapshot) || typeof snapshot.cwd !== "string") throw new Error("invalid snapshot");
+					const output = new RunOutput();
+					const bytes = encodeRawPng(new Uint8Array([255, 0, 0, 255]), 1, 1, 4);
+					void emitScreenshot(
+						{ bytes, mimeType: "image/png", area: "page", scale: 1 },
+						{
+							session: {
+								cwd: snapshot.cwd,
+								browserScreenshotDir: snapshot.browserScreenshotDir as string | undefined,
+								sandboxed: snapshot.sandboxed === true,
+							},
+							output,
+							pointer: new PointerSpace(),
+							screenshots: [],
+						},
+					).then(
+						dest => {
+							dests.push(dest);
+							pending.resolve({ displays: output.finish(), returnValue: dest, screenshots: [] });
+						},
+						error => pending.reject(error),
+					);
+				} catch (error) {
+					pending.reject(error);
+				}
+			});
+			insertTab(
+				name,
+				fakeRelayTab(name, "vibe-explorer-owner", {
+					worker,
+					pending: new Map(),
+					denyDownloads: true,
+				}),
+			);
+			const tool = new VibeBrowserTool(session);
+			const result = await tool.execute("shot", {
+				action: "call",
+				name,
+				chain: [{ method: "screenshot" }],
+			});
+			expect(result.content.some(part => part.type === "image")).toBe(true);
+			expect(dests).toHaveLength(1);
+			expect(dests[0]).toStartWith(os.tmpdir());
+			expect(dests[0]).not.toStartWith(sentinel);
+			expect(await fs.readdir(sentinel)).toEqual([]);
+		} finally {
+			for (const dest of dests) await fs.rm(dest, { force: true });
+			await fs.rm(sentinel, { recursive: true, force: true });
+		}
+	});
+
+	it("refuses explicit screenshot paths inside the sandboxed emitter", async () => {
+		const output = new RunOutput();
+		await expect(
+			emitScreenshot(
+				{
+					bytes: encodeRawPng(new Uint8Array([0, 0, 0, 255]), 1, 1, 4),
+					mimeType: "image/png",
+					area: "page",
+					scale: 1,
+					path: path.join(process.cwd(), "should-not-write.png"),
+				},
+				{
+					session: { cwd: process.cwd(), sandboxed: true },
+					output,
+					pointer: new PointerSpace(),
+					screenshots: [],
+				},
+			),
+		).rejects.toThrow(/paths are not allowed in this sandboxed browser session/);
+	});
+
+	it("denies downloads initiated by a relayOnly relay tab through Page.setDownloadBehavior", async () => {
+		const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+		const page = {
+			mainFrame: () => ({
+				client: {
+					send: async (method: string, params: Record<string, unknown>) => {
+						sent.push({ method, params });
+						return {};
+					},
+				},
+			}),
+			on: () => {},
+			off: () => {},
+		} as unknown as Page;
+		const connection = {
+			send: async (method: string, params: Record<string, unknown>) => {
+				sent.push({ method, params });
+				return {};
+			},
+			createSession: () => undefined,
+			on: () => {},
+			off: () => {},
+		};
+		const browser = { _connection: connection } as unknown as Browser;
+		const downloads = new DownloadManager(browser, page, "PAGEx.1", {
+			perTab: false,
+			relay: true,
+			denyDownloads: true,
+			notice: () => true,
+		});
+		await downloads.start();
+		expect(sent[0]).toEqual({ method: "Page.setDownloadBehavior", params: { behavior: "deny" } });
+		expect(sent.some(entry => entry.method === "OMP.armDownloads")).toBe(true);
+	});
+
+	it("fails closed when the relay tab cannot apply the download deny policy", async () => {
+		const page = {
+			mainFrame: () => ({
+				client: {
+					send: async () => {
+						throw new Error("Command not found");
+					},
+				},
+			}),
+			on: () => {},
+			off: () => {},
+		} as unknown as Page;
+		const connection = { send: async () => ({}), createSession: () => undefined, on: () => {}, off: () => {} };
+		const browser = { _connection: connection } as unknown as Browser;
+		const downloads = new DownloadManager(browser, page, "PAGEx.1", {
+			perTab: false,
+			relay: true,
+			denyDownloads: true,
+			notice: () => true,
+		});
+		await expect(downloads.start()).rejects.toThrow(/Cannot block downloads for this relay tab/);
+	});
+});
+
+describe("vibe_browser ownership TOCTOU guards", () => {
+	it("rejects an open whose acquire critical section sees an ancestor's same-name tab appear during an await", async () => {
+		const session = makeSession();
+		const name = `vibe-toctou-open-${crypto.randomUUID()}`;
+		const fakeBrowser = fakeRelayBrowserHandle();
+		const acquire = spyOn(registry, "acquireBrowser").mockImplementation(async () => {
+			insertTab(name, fakeRelayTab(name, "ancestor-owner", { denyDownloads: true }));
+			return fakeBrowser;
+		});
+		spyOn(probe, "relayExtensionNotice").mockResolvedValue(null);
+		const tool = new VibeBrowserTool(session);
+		await expect(tool.execute("open", { action: "open", name, url: "https://example.test" })).rejects.toThrow(
+			/may only reuse tab/,
+		);
+		expect(acquire).toHaveBeenCalledTimes(1);
+		const tab = getTabsMapForTest().get(name);
+		expect(tab?.ownerSessionId).toBe("ancestor-owner");
+		expect(tab?.state).toBe("alive");
+	});
+
+	it("rejects a relayOnly run against another owner's tab without dispatching to its worker", async () => {
+		const session = makeSession();
+		const name = `vibe-toctou-call-${crypto.randomUUID()}`;
+		const worker = fakeWorker();
+		insertTab(name, fakeRelayTab(name, "ancestor-owner", { worker, pending: new Map() }));
+		await expect(
+			runInTab(name, {
+				code: "return 1",
+				timeoutMs: 1_000,
+				session,
+				relayOnlyOwnerId: "vibe-explorer-owner",
+			}),
+		).rejects.toThrow(/may only call tab/);
+		expect(worker.send).not.toHaveBeenCalled();
+	});
+
+	it("revalidates the exact owner after the pre-run resume await before dispatching", async () => {
+		const session = makeSession();
+		const name = `vibe-toctou-owner-mutation-${crypto.randomUUID()}`;
+		const worker = fakeWorker();
+		const tab = fakeRelayTab(name, "vibe-explorer-owner", {
+			worker,
+			pending: new Map(),
+			denyDownloads: true,
+		});
+		let frozenReads = 0;
+		Object.defineProperty(tab, "frozen", {
+			configurable: true,
+			get() {
+				if (frozenReads++ === 0) tab.ownerSessionId = "ancestor-owner";
+				return false;
+			},
+		});
+		insertTab(name, tab);
+		await expect(
+			runInTab(name, {
+				code: "return 1",
+				timeoutMs: 1_000,
+				session,
+				relayOnlyOwnerId: "vibe-explorer-owner",
+			}),
+		).rejects.toThrow(/may only call tab/);
+		expect(worker.send).not.toHaveBeenCalled();
+		expect(tab.ownerSessionId).toBe("ancestor-owner");
+	});
+
+	it("rejects releasing another owner's tab and revalidates ownership at the close critical section", async () => {
+		const session = makeSession();
+		const foreignName = `vibe-toctou-close-foreign-${crypto.randomUUID()}`;
+		const foreignWorker = fakeWorker();
+		const foreign = fakeRelayTab(foreignName, "ancestor-owner", {
+			worker: foreignWorker,
+			pending: new Map(),
+		});
+		insertTab(foreignName, foreign);
+		await expect(
+			releaseTab(foreignName, { relayOnlyOwnerId: "vibe-explorer-owner", timeoutMs: 100 }),
+		).rejects.toThrow(/may only close tab/);
+		expect(foreign.state).toBe("alive");
+		expect(foreignWorker.terminate).not.toHaveBeenCalled();
+
+		const changingName = `vibe-toctou-close-change-${crypto.randomUUID()}`;
+		const changingWorker = fakeWorker();
+		const changing = fakeRelayTab(changingName, "vibe-explorer-owner", {
+			worker: changingWorker,
+			pending: new Map(),
+			denyDownloads: true,
+		});
+		let ownerReads = 0;
+		Object.defineProperty(changing, "ownerSessionId", {
+			configurable: true,
+			get() {
+				return ownerReads++ === 0 ? "vibe-explorer-owner" : "ancestor-owner";
+			},
+		});
+		insertTab(changingName, changing);
+		const tool = new VibeBrowserTool(session);
+		await expect(tool.execute("close", { action: "close", name: changingName })).rejects.toThrow(
+			/may only close tab/,
+		);
+		expect(changing.state).toBe("alive");
+		expect(changingWorker.terminate).not.toHaveBeenCalled();
 	});
 });

@@ -180,6 +180,8 @@ export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle>
 	 * does, and goes with the page when omp closes it; a page left open in the user's browser keeps it until the sweep.
 	 */
 	uploadDir: string;
+	/** RelayOnly Vibe Explorer tab: downloads initiated by the page are denied. */
+	denyDownloads?: boolean;
 	/** In flight while a worker that exited on its own is replaced; runs wait for it before driving the tab. */
 	workerRecovery?: Promise<boolean>;
 	/** `Date.now()` of the last unexpected worker exit; a second one soon after closes the tab instead. */
@@ -277,6 +279,11 @@ export interface AcquireTabOptions {
 	 * branches keep them, and only a relay page outlives them.
 	 */
 	persist?: boolean;
+	/**
+	 * Vibe Explorer relayOnly sandbox: the tab must be a live relay page owned by exactly this session/owner id.
+	 * Checked in the acquire/reuse critical section and by every run and close against that owner.
+	 */
+	relayOnlyOwnerId?: string;
 }
 
 export interface AcquireTabResult {
@@ -291,6 +298,8 @@ export type RunInTabOptions = {
 	timeoutMs: number;
 	signal?: AbortSignal;
 	session: ToolSession;
+	/** RelayOnly sandbox owner id: the tab must still be this session's live owned relay page at dispatch. */
+	relayOnlyOwnerId?: string;
 	/** The call is a direct `tab.waitForDownload()`. */
 	waitsForDownload?: boolean;
 	/**
@@ -306,6 +315,8 @@ export interface ReleaseTabOptions {
 	keepPage?: boolean;
 	/** Maximum time for each asynchronous cleanup resource before close fails with diagnostics. */
 	timeoutMs?: number;
+	/** RelayOnly sandbox owner id: only this session's live relay page under the name may be closed. */
+	relayOnlyOwnerId?: string;
 }
 
 const tabs = new Map<string, TabSession>();
@@ -600,6 +611,25 @@ export type TabOpener = Pick<
 	"ownerSessionId" | "ownerAgentId" | "ownerAgentKey" | "ancestorAgentKeys"
 >;
 
+/** Whether `tab` is a live relay page owned by exactly `ownerId` (the Vibe Explorer relayOnly sandbox). */
+export function isRelayOwnedTab(tab: TabSession, ownerId: string): boolean {
+	return (
+		tab.state === "alive" &&
+		tab.ownerSessionId === ownerId &&
+		tab.kindTag === "relay" &&
+		tab.persist !== true &&
+		tab.backend === "worker" &&
+		tab.ownsPage
+	);
+}
+
+/** Clear refusal for a relayOnly open/call/close that would borrow or touch another session's tab. */
+export function relayOnlyTabOwnershipError(name: string, verb: string): ToolError {
+	return new ToolError(
+		`vibe_browser may only ${verb} tab ${JSON.stringify(name)} that this session opened itself through the Chrome relay; it never borrows existing user or parent tabs.`,
+	);
+}
+
 /**
  * Refuses an open naming `tab` that would take over another agent's tab. Tab names are one namespace across the agents
  * on a thread, so an open may reuse its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a
@@ -685,6 +715,14 @@ async function acquireTabImpl(
 	if (opts.signal?.aborted) {
 		throw new ToolAbortError("Browser tab open aborted");
 	}
+	if (opts.relayOnlyOwnerId !== undefined) {
+		if (opts.ownerSessionId !== opts.relayOnlyOwnerId) {
+			throw new ToolError("RelayOnly browser tabs require the exact owning session identity.");
+		}
+		if (browser.kind.kind !== "relay") {
+			throw new ToolError("RelayOnly browser tabs require the omp ChromeRelay browser.");
+		}
+	}
 	killedTabs.delete(name);
 	// Temporary refCount hold so releasing an existing tab on the SAME browser
 	// below cannot drop it to refCount 0 and dispose the instance we are about
@@ -696,6 +734,14 @@ async function acquireTabImpl(
 	if (reattaching) await reattaching;
 	const existing = tabs.get(name);
 	if (existing) {
+		if (opts.relayOnlyOwnerId !== undefined) {
+			if (!isRelayOwnedTab(existing, opts.relayOnlyOwnerId)) throw relayOnlyTabOwnershipError(name, "reuse");
+			if (existing.backend === "worker" && existing.denyDownloads !== true) {
+				throw new ToolError(
+					`Tab ${JSON.stringify(name)} is not protected by the relayOnly download policy; close it and open a fresh tab.`,
+				);
+			}
+		}
 		claimTabName(existing, opts, "reuse");
 		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
 			throw existing.ternTab.rendererFailure;
@@ -799,6 +845,9 @@ async function acquireTabImpl(
 										code: `await page.setViewport({ width: ${opts.viewport.width}, height: ${opts.viewport.height}, deviceScaleFactor: ${dsf === undefined ? "undefined" : String(dsf)}, isMobile: ${opts.viewport.isMobile === true}, hasTouch: ${opts.viewport.hasTouch === true} });`,
 										timeoutMs: opts.timeoutMs,
 										signal: opts.signal,
+										...(opts.relayOnlyOwnerId === undefined
+											? {}
+											: { relayOnlyOwnerId: opts.relayOnlyOwnerId }),
 									};
 								})()
 							: undefined;
@@ -830,6 +879,13 @@ async function acquireTabImpl(
 				}
 				if (existing.backend === "webkit" && opts.visible !== undefined) {
 					await setWebKitTabShown(existing, opts.visible);
+				}
+				if (opts.relayOnlyOwnerId !== undefined) {
+					const current = tabs.get(name);
+					if (!current || !isRelayOwnedTab(current, opts.relayOnlyOwnerId)) {
+						throw relayOnlyTabOwnershipError(name, "reuse");
+					}
+					return { tab: current, created: false, note };
 				}
 				return { tab: tabs.get(name)!, created: false, note };
 			}
@@ -959,6 +1015,7 @@ async function acquireTabImpl(
 		lastActivityAt: Date.now(),
 		frozen: false,
 		uploadDir: initPayload.uploadDir,
+		denyDownloads: opts.relayOnlyOwnerId !== undefined,
 		insecure: opts.insecure,
 		connectionScoped,
 		openOptions: connectionScoped
@@ -1008,6 +1065,7 @@ async function navigateOpenedTab(
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
 				signal: opts.signal,
+				...(opts.relayOnlyOwnerId === undefined ? {} : { relayOnlyOwnerId: opts.relayOnlyOwnerId }),
 			},
 			{ cwd: getProjectDir() },
 		);
@@ -1392,6 +1450,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				session: opts.session,
 				waitsForDownload: opts.waitsForDownload,
 				onNotice: opts.onNotice,
+				...(opts.relayOnlyOwnerId === undefined ? {} : { relayOnlyOwnerId: opts.relayOnlyOwnerId }),
 			}
 		: {
 				code: opts.code,
@@ -1400,14 +1459,17 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				session: opts.session,
 				waitsForDownload: opts.waitsForDownload,
 				onNotice: opts.onNotice,
+				...(opts.relayOnlyOwnerId === undefined ? {} : { relayOnlyOwnerId: opts.relayOnlyOwnerId }),
 			};
+	const relayOnly = opts.relayOnlyOwnerId !== undefined;
 	const result = await runInTabWithSnapshot(name, invocation, {
 		cwd: opts.session.cwd,
-		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
+		browserScreenshotDir: relayOnly ? undefined : expandBrowserScreenshotDir(opts.session),
 		excludeWebP: webpExclusionForModel(model),
 		screenshotLimits: model && screenshotLimits(model),
 		// Only a registered prelude defines the `computer` global the notice names; the setting alone does not.
 		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
+		sandboxed: relayOnly,
 	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
@@ -1429,6 +1491,8 @@ type RunTabOptions = {
 	timeoutMs: number;
 	signal?: AbortSignal;
 	session?: ToolSession;
+	/** RelayOnly sandbox owner id: revalidated after the pre-run resume and before dispatch. */
+	relayOnlyOwnerId?: string;
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
 	readopted?: boolean;
 	waitsForDownload?: boolean;
@@ -1451,6 +1515,12 @@ async function runInTabWithSnapshot(
 	opts: RunTabOptions,
 	snapshot: SessionSnapshot,
 ): Promise<RunResultOk> {
+	if (opts.relayOnlyOwnerId !== undefined) {
+		const observed = tabs.get(name);
+		if (observed && !isRelayOwnedTab(observed, opts.relayOnlyOwnerId)) {
+			throw relayOnlyTabOwnershipError(name, "call");
+		}
+	}
 	// Chrome kept omp out of this tab at its last re-adoption: re-adopt it first, a reattach this call and any beside it
 	// wait for as for one after a worker exit. A call that navigates it moves it with Chrome's tab API first, which
 	// needs no debugger, and is answered by that navigation.
@@ -1484,6 +1554,9 @@ async function runInTabWithSnapshot(
 		throw new ToolError(
 			killed ? `Tab ${JSON.stringify(name)} was killed: ${killed}. Reopen it.` : notAliveMessage(name),
 		);
+	}
+	if (opts.relayOnlyOwnerId !== undefined && !isRelayOwnedTab(tab, opts.relayOnlyOwnerId)) {
+		throw relayOnlyTabOwnershipError(name, "call");
 	}
 	if (tab.pending.size > 0) {
 		const runs = [...tab.pending.values()];
@@ -1599,6 +1672,9 @@ async function dispatchRun(
 			`Tab ${JSON.stringify(name)}'s worker was replaced while the tab was being resumed; retry the call.`,
 		);
 		return await Promise.race([promise, Promise.reject(replaced)]);
+	}
+	if (opts.relayOnlyOwnerId !== undefined && !isRelayOwnedTab(tab, opts.relayOnlyOwnerId)) {
+		throw relayOnlyTabOwnershipError(name, "call");
 	}
 	if (tab.backend === "cmux" || tab.backend === "tern" || tab.backend === "webkit") {
 		const runSignal = opts.signal ? AbortSignal.any([opts.signal, closeAc.signal]) : closeAc.signal;
@@ -1945,6 +2021,15 @@ export async function releaseTab(name: string, opts: ReleaseTabOptions = {}): Pr
 	if (!tab) {
 		logger.debug("releaseTab: unknown tab", { name });
 		return false;
+	}
+	if (opts.relayOnlyOwnerId !== undefined) {
+		const matches =
+			tab.ownerSessionId === opts.relayOnlyOwnerId &&
+			tab.kindTag === "relay" &&
+			tab.backend === "worker" &&
+			tab.ownsPage &&
+			tab.persist !== true;
+		if (!matches) throw relayOnlyTabOwnershipError(name, "close");
 	}
 	const ongoing = releaseInflight.get(tab);
 	if (ongoing) {
@@ -2689,6 +2774,7 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		allowedDomains: opts.allowedDomains,
 		initScripts: opts.initScripts,
 		downloadsPath: opts.downloadsPath,
+		denyDownloads: opts.relayOnlyOwnerId !== undefined,
 		userAgent: opts.userAgent,
 		insecure: opts.insecure,
 		userDriven,
@@ -3060,6 +3146,7 @@ async function recycleTimedOutWorkerTab(
 		recover: opts.recover ?? true,
 		userDriven: tab.kindTag === "connected" || tab.kindTag === "relay",
 		relay: tab.kindTag === "relay",
+		denyDownloads: tab.denyDownloads === true,
 		frontTab: frontTabSource(tab.browser.kind),
 		openedInFront: tab.kindTag === "headless",
 		browserPid: tab.browser.pid,
