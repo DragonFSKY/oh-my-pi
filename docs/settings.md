@@ -491,6 +491,7 @@ modelRoles:
    default: anthropic/claude-sonnet-4-5
    smol: openai/gpt-4.1-mini
    slow: anthropic/claude-opus-4-5:high
+   vibe: openai-codex/gpt-6.3-astra:high
    vision: google/gemini-3.1-pro-preview
    plan: anthropic/claude-opus-4-5
    advisor: anthropic/claude-sonnet-4-5:medium
@@ -537,7 +538,7 @@ enabledModels:
    - claude-sonnet-4-5
 ```
 
-Built-in chat roles are `default`, `smol`, `slow`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, `advisor`, and `widget`. The `tiny` and `memory` roles accept both `tiny` catalog models and ordinary chat models. `tiny` also serves `display.stepSummaries` captions, which carry the step's text and its tool calls and results to the role's model and its fallback chain. `widget` writes the spec behind each background job's live widget and resolves like `smol` until assigned. Built-in model-kind roles are `image`, `web`, `speech`, `dictation`, and `judge`; they select image, search/grounded-chat, TTS, STT, and judgment runners respectively. `judge` also accepts tiny and chat models, which is why aliases such as `@tiny` are valid fallbacks. Catalog kinds are `chat`, `tiny`, `image`, `tts`, `stt`, `search`, and `judge`; a custom model with no `kind` remains a chat model.
+Built-in chat roles are `default`, `smol`, `slow`, `vibe`, `vision`, `plan`, `commit`, `tiny`, `memory`, `task`, `advisor`, and `widget`. `vibe` is the Vibe director role; when unset it defaults to `openai-codex/gpt-6.3-astra:high` and is not an alias for `slow`. Vibe workers use the normal `task` routing instead. The `tiny` and `memory` roles accept both `tiny` catalog models and ordinary chat models. `tiny` also serves `display.stepSummaries` captions, which carry the step's text and its tool calls and results to the role's model and its fallback chain. `widget` writes the spec behind each background job's live widget and resolves like `smol` until assigned. Built-in model-kind roles are `image`, `web`, `speech`, `dictation`, and `judge`; they select image, search/grounded-chat, TTS, STT, and judgment runners respectively. `judge` also accepts tiny and chat models, which is why aliases such as `@tiny` are valid fallbacks. Catalog kinds are `chat`, `tiny`, `image`, `tts`, `stt`, `search`, and `judge`; a custom model with no `kind` remains a chat model.
 
 Open `/model` and enter the **Roles** view to assign roles and edit their fallback rows. Chat roles and model-kind roles appear in separate capability sections, and the picker filters assignments to models accepted by the selected role. List the same catalog directly with `omp models --kind chat`, `omp models --kind tiny`, `omp models --kind image`, `omp models --kind tts`, `omp models --kind stt`, `omp models --kind search`, or `omp models --kind judge`; use `--kind all` for everything.
 

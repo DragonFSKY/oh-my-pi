@@ -42,7 +42,12 @@ describe("vibe wall hides director-killed sessions", () => {
 
 		expect(result.details?.screens.map(screen => screen.id)).toEqual(["Live", "Crashed"]);
 		expect(result.details?.hiddenKilled).toEqual(["Killed1", "Killed2"]);
-		expect(text).toContain("- `Crashed` [fast] dead");
+		const lines = text.split("\n");
+		const liveLine = lines.find(line => line.includes("`Live`"));
+		const crashedLine = lines.find(line => line.includes("`Crashed`"));
+		expect(liveLine).toContain("idle");
+		expect(crashedLine).toContain("dead");
+		expect(text).not.toMatch(/\b(?:fast|good)\b/i);
 		expect(text).not.toContain("- `Killed1`");
 		expect(text).toContain("Killed (2, transcripts at history://<id>): `Killed1`, `Killed2`");
 	});

@@ -1,3 +1,3 @@
-Terminates worker session: aborts in-flight turn, if any; discards session. Conversation cannot continue; transcript remains readable at `history://<id>`.
+Terminates a worker session: aborts any in-flight turn and discards the session. Conversation cannot continue; transcript remains readable at `history://<id>`.
 
-Kill stuck, looping, or completed-workstream sessions. Free dead weight → legible roster.
+Kill stuck or retired workstreams. Reuse live sessions for follow-ups rather than killing and respawning.

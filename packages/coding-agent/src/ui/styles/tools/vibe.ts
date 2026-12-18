@@ -7,7 +7,7 @@
  *   `> message` rows (two while collapsed, six expanded, a blinking `▌`
  *   while the call is working), `╰─` and the delivery outcome.
  * - `wall`: `ⓘ vibe sessions (5) 3 on air · …`, then a mini terminal per
- *   worker card: status, cli badge, id (sweeping while it works), state,
+ *   Worker card: status, Worker badge, id (sweeping while it works), state,
  *   turns, turn age, model; its turn message, recent trace (two collapsed,
  *   six expanded), current tool, output tail (one/three), last activity,
  *   and the settled outcome in the bottom rail.
@@ -172,8 +172,8 @@ function paintCard(card: UiNode, cx: PaintContext, expanded: boolean): string[] 
 	const parts = [cardMark(cx, props.status, live)];
 	const children = card.children();
 	const meta = children[0];
-	const badge = meta?.children().find(child => child.kind === "badge");
-	if (badge) {
+	for (const badge of meta?.children() ?? []) {
+		if (badge.kind !== "badge") continue;
 		const badgeProps = badge.props() as {
 			text?: string;
 			term?: { color?: string };

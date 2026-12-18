@@ -5,7 +5,7 @@
  * to the plan model on entry and restores the pre-plan model on exit. The same
  * policy also runs when the `plan` role is reassigned mid-planning, so a
  * correction to the wrong plan model takes effect at the next turn boundary
- * (issue #5657).
+ * (issue #5657). Vibe mode reuses the same transition for its `vibe` role.
  *
  * This module holds only the pure decision — what transition a given
  * (current model, resolved role, streaming) triple implies — so the branching

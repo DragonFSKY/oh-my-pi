@@ -70,9 +70,21 @@ export async function enforcePlanModeWrite(
 	targetPath: string,
 	options?: { move?: string; op?: "create" | "update" | "delete"; signal?: AbortSignal },
 ): Promise<void> {
-	if (!session.getPlanModeState?.()?.enabled) return;
+	const state = session.getPlanModeState?.();
+	if (!state?.enabled) return;
 	if (options?.move) throw new ToolError("Plan mode: renaming files is not allowed.");
 	if (options?.op === "delete") throw new ToolError("Plan mode: deleting files is not allowed.");
+	if (state.planFileOnly) {
+		// Vibe Plan restricts the director to the designated plan URI and canonical local-sandbox containment:
+		// handler-backed schemes such as agent:// fail the URI check, and a symlink escaping the sandbox fails containment.
+		const router = InternalUrlRouter.instance();
+		const normalizedTarget = router.normalize(unwrapHashlineHeaderPath(targetPath));
+		const normalizedPlan = router.normalize(state.planFilePath);
+		if (normalizedTarget === normalizedPlan && (await targetsLocalSandbox(session, targetPath, options?.signal))) {
+			return;
+		}
+		throw new ToolError(`Plan mode: only the plan file (${state.planFilePath}) may be written.`);
+	}
 	if (await targetsLocalSandbox(session, targetPath, options?.signal)) return;
 
 	throw new ToolError(

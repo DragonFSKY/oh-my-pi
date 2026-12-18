@@ -51,6 +51,7 @@ import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
 import type { WorkspaceTree } from "../workspace-tree";
+import type { VibeWorkerToolGuard } from "../vibe/worker-guard";
 import { DSM_REFERENCES, type DsmReferenceOwner } from "../disasm/reference-owner";
 import { AskTool } from "./ask";
 import { AstEditTool } from "./ast-edit";
@@ -327,6 +328,8 @@ export interface ToolSession {
 	restrictToolNames?: boolean;
 	/** Restricted session that admits its bound extensions' tools; restricted task subagents inherit it. */
 	allowRestrictedExtensionTools?: boolean;
+	/** Hard Vibe strategy-worker guard; absent for ordinary task/eval subagents. */
+	vibeWorkerGuard?: VibeWorkerToolGuard;
 	/** Task recursion depth (0 = top-level, 1 = first child, etc.) */
 	taskDepth?: number;
 	/**

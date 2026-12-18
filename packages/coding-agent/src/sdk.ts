@@ -424,6 +424,7 @@ import { persistSessionMediaFile } from "./utils/media-file";
 import { normalizePromptPath } from "./utils/prompt-path";
 import { buildNamedToolChoice } from "./utils/tool-choice";
 import { VibeSessionRegistry } from "./vibe/runtime";
+import { type VibeWorkerToolGuard, wrapVibeWorkerTool } from "./vibe/worker-guard";
 import { registerLocalInferenceApi } from "./tiny/local-inference-api";
 import { shutdownTinyTitleClient } from "./tiny/title-client";
 import { buildWorkspaceTree, type WorkspaceTree } from "./workspace-tree";
@@ -1066,6 +1067,8 @@ export interface CreateAgentSessionOptions {
 	 * (task tool, revival) inherit the opt-in. Default: false.
 	 */
 	allowRestrictedExtensionTools?: boolean;
+	/** Hard per-session execution guard for Vibe strategy workers. */
+	vibeWorkerGuard?: VibeWorkerToolGuard;
 
 	/** Output schema for structured completion (subagents). */
 	outputSchema?: unknown;
@@ -3036,6 +3039,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			restrictToolNames,
 			allowRestrictedExtensionTools,
+			vibeWorkerGuard: options.vibeWorkerGuard,
 			get hasEditTool() {
 				if (options.hasEditTool !== undefined) return options.hasEditTool;
 				const requestedToolNames = options.toolNames ? normalizeToolNames(options.toolNames) : undefined;
@@ -4528,6 +4532,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		for (const tool of toolRegistry.values()) {
 			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
 		}
+		if (options.vibeWorkerGuard) {
+			const guard = options.vibeWorkerGuard;
+			for (const tool of toolRegistry.values()) {
+				toolRegistry.set(tool.name, wrapVibeWorkerTool(tool, guard));
+			}
+		}
 		// Image and speech generation are optional custom tools gated by live settings.
 		// They install here, not through the custom-tools extension, so the settings
 		// reconcile can add and remove exactly the entries it owns and never a
@@ -4657,7 +4667,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const native = wrapToolWithMetaNotice(tool);
 				nativeToolsByName.set(name, native);
 				if (registered) continue;
-				toolRegistry.set(name, new ExtensionToolWrapper(native, extensionRunner) as Tool);
+				const wrapped = new ExtensionToolWrapper(native, extensionRunner) as Tool;
+				toolRegistry.set(
+					name,
+					options.vibeWorkerGuard ? wrapVibeWorkerTool(wrapped, options.vibeWorkerGuard) : wrapped,
+				);
 				builtInRegistryToolNames.add(name);
 				// As at construction: explicit lists activate requested names, session-managed
 				// force-includes and the checkpoint/rewind pair; other auto-includes stay inactive.
@@ -5140,14 +5154,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				memoryBackend: memoryBackend?.id,
 				securityEnabled: cfgSecurityEnabled.get(settings),
 				settingsApproval: toolSession.settingsApproval === true,
-				crossInstanceAgents: cfgTaskCrossInstance.get(settings),
+				crossInstanceAgents: !options.vibeWorkerGuard && cfgTaskCrossInstance.get(settings),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				model: getActiveModelString(),
 				includeModelInPrompt: cfgIncludeModelInPrompt.get(settings),
 				personality: agentKind === "sub" || options.printMode === true ? "none" : cfgPersonality.get(settings),
 				interactiveChrome: options.printMode !== true,
 				subagent: agentKind === "sub",
-				agentMessaging: isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
+				agentMessaging:
+					!options.vibeWorkerGuard && isIrcEnabled(settings, options.taskDepth ?? 0, isSubagentSession),
 				mcpUriAccess: options.mcpServers?.length !== 0,
 				renderMermaid: tuiTranscript && cfgTuiRenderMermaid.get(settings),
 				renderSvg: tuiTranscript && cfgTuiRenderSvg.get(settings),

@@ -78,6 +78,7 @@ import type {
 	StructuredSubagentSchemaSource,
 } from "./task-details";
 import type { WorkPoolYieldItem } from "./workpool-yield";
+import type { VibeWorkerAccess } from "../vibe/worker-policy";
 import { parseIsolationBackend } from "./worktree";
 
 import {
@@ -192,6 +193,8 @@ export interface StructuredSubagentRequest {
 	maxRuntimeMs?: number;
 	/** Kernel-defined tools explicitly exposed to this child. */
 	customTools?: CustomTool[];
+	/** Vibe strategy worker access profile; absent for ordinary task/eval subagents. */
+	vibeWorker?: VibeWorkerAccess;
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	signal?: AbortSignal;
@@ -880,6 +883,7 @@ function buildExecutorOptions(
 		mcpServers: session.mcpServers,
 		enableMCP,
 		customTools: request.customTools,
+		vibeWorker: request.vibeWorker,
 		workPoolYieldItems: request.workPoolYieldItems,
 		contextFiles: session.contextFiles,
 		noContextFiles: session.noContextFiles,

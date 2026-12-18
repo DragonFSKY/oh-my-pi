@@ -1,5 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { type VibeCli } from "../tools/details/vibe";
+import type { DirectorRole } from "./director-reports";
+import type { VibeStrategy } from "./strategy";
 /**
  * Vibe session lifecycle vocabulary: the persisted `vibe-session-lifecycle`
  * custom-entry schema and its parser.
@@ -30,6 +32,8 @@ export interface VibeSpawnLifecycleEvent extends VibeLifecycleBase {
 	agent: string;
 	childSessionFile: string;
 	createdAt: number;
+	/** Director-only worker role; absent for legacy workers and non-director strategies. */
+	role?: DirectorRole;
 }
 
 export interface VibeTurnLifecycleEvent extends VibeLifecycleBase {
@@ -47,11 +51,46 @@ export interface VibeTombstoneRevocationEvent extends VibeLifecycleBase {
 	reason: "mode-exit";
 }
 
+export interface VibeStrategyLifecycleEvent extends VibeLifecycleBase {
+	action: "strategy";
+	strategy: VibeStrategy;
+	reason?: string;
+	at: number;
+}
+
+/** Persisted single-report payload restored incrementally with `DirectorReports.restore(report)`. */
+export interface VibePersistedDirectorReport {
+	id: string;
+	workerId: string;
+	turn: number;
+	role: DirectorRole;
+	output: string;
+	preview: string;
+}
+
+/** One archived director report; base `id` is the worker id. */
+export interface VibeReportLifecycleEvent extends VibeLifecycleBase {
+	action: "report";
+	report: VibePersistedDirectorReport;
+}
+
+/** One director acceptance/rejection record; persisted once per report. */
+export interface VibeReportVerdictLifecycleEvent extends VibeLifecycleBase {
+	action: "report-verdict";
+	reportId: string;
+	decision: "accept" | "reject";
+	evidence: string;
+	at: number;
+}
+
 export type VibeLifecycleEvent =
 	| VibeSpawnLifecycleEvent
 	| VibeTurnLifecycleEvent
 	| VibeTombstoneLifecycleEvent
-	| VibeTombstoneRevocationEvent;
+	| VibeTombstoneRevocationEvent
+	| VibeStrategyLifecycleEvent
+	| VibeReportLifecycleEvent
+	| VibeReportVerdictLifecycleEvent;
 
 function objectRecord(value: unknown): Record<string, unknown> | undefined {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
@@ -73,6 +112,7 @@ const LifecycleEvent = type({
 	agent: "string",
 	childSessionFile: "string",
 	createdAt: "number",
+	"role?": "'explorer' | 'builder' | 'reviewer'",
 })
 	.or({ ...lifecycleBase, action: "'turn-started' | 'turn-settled'", turn: "number.integer >= 1" })
 	.or({
@@ -80,7 +120,34 @@ const LifecycleEvent = type({
 		action: "'tombstone'",
 		reason: "'explicit-kill' | 'mode-exit' | 'spawn-failed' | 'unrecoverable'",
 	})
-	.or({ ...lifecycleBase, action: "'tombstone-revoked'", reason: "'mode-exit'" });
+	.or({ ...lifecycleBase, action: "'tombstone-revoked'", reason: "'mode-exit'" })
+	.or({
+		...lifecycleBase,
+		action: "'strategy'",
+		strategy: "'director' | 'swarm' | 'flow'",
+		"reason?": "string",
+		at: "number",
+	})
+	.or({
+		...lifecycleBase,
+		action: "'report'",
+		report: type({
+			id: "string > 0",
+			workerId: "string > 0",
+			turn: "number.integer >= 1",
+			role: "'explorer' | 'builder' | 'reviewer'",
+			output: "string",
+			preview: "string",
+		}),
+	})
+	.or({
+		...lifecycleBase,
+		action: "'report-verdict'",
+		reportId: "string > 0",
+		decision: "'accept' | 'reject'",
+		evidence: "string > 0",
+		at: "number",
+	});
 
 /** Parse one persisted lifecycle payload; `undefined` for foreign/malformed data. */
 export function parseLifecycleEvent(value: unknown): VibeLifecycleEvent | undefined {

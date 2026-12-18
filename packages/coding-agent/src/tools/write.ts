@@ -663,7 +663,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 							),
 						);
 					}
-					if (!touchesNoFiles) {
+					if (!touchesNoFiles || this.session.getPlanModeState?.()?.planFileOnly === true) {
 						await enforcePlanModeWrite(this.session, path, { op: "update", signal });
 					}
 					emitWriteProgress(cleanBytes, path);

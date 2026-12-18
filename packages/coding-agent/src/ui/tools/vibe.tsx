@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
- * Vibe (worker CLI sessions the director drives): spawn and send show a mini
+ * Vibe (Worker sessions the director drives): spawn and send show a mini
  * composer (the message being typed, then the delivery outcome); wait and
- * list show the "TV wall", one inset card per worker session with its live
+ * list show the "TV wall", one inset card per Worker session with its live
  * trace, current tool and output tail; kill is a head line.
  *
  * Terminal look: `vibe` (`src/ui/styles/tools/vibe.ts`). Views name the
@@ -21,12 +21,21 @@ import { registerToolPresenter } from "./registry";
 type SettledStatus = "completed" | "failed" | "cancelled";
 
 export interface VibeArgs {
+	/** Legacy persisted spawn arg; new calls omit it and present Worker. */
 	readonly cli?: VibeCli;
 	readonly prompt?: string;
 	readonly name?: string;
+	readonly group?: string;
+	readonly role?: string;
+	readonly reports?: readonly string[];
 	readonly session?: string;
 	readonly message?: string;
 	readonly sessions?: readonly string[];
+	readonly action?: string;
+	readonly summary?: string;
+	readonly id?: string;
+	readonly section?: string;
+	readonly evidence?: string;
 }
 
 /** Trace lines a card keeps (the collapsed look shows fewer). */
@@ -40,12 +49,31 @@ const NAME_MAX = 40;
 /** Longest session list in a terminal line. */
 const LIST_MAX = 60;
 
+const ROLE_LABELS: Readonly<Record<string, string>> = {
+	explorer: "Explorer",
+	builder: "Builder",
+	reviewer: "Reviewer",
+};
+
+/** Title-cased role name for persisted/streamed args; unknown or absent roles render as legacy Worker. */
+function roleLabel(role: unknown): string | undefined {
+	if (typeof role !== "string") return undefined;
+	return ROLE_LABELS[role.toLowerCase()];
+}
+
 /** The call's head detail; `max` cuts names for the terminal line. */
 function callLabel(op: VibeOp, args: VibeArgs | undefined, cut: boolean): string {
 	const name = (text: string, max: number) => (cut ? oneLine(text, max) : text);
 	switch (op) {
-		case "spawn":
-			return `spawn ${args?.cli ?? "?"}${args?.name ? ` · ${name(args.name, NAME_MAX)}` : ""}`;
+		case "spawn": {
+			const role = roleLabel(args?.role);
+			const label = args?.name ? ` · ${name(args.name, NAME_MAX)}` : "";
+			const group = args?.group ? ` · group ${name(args.group, NAME_MAX)}` : "";
+			const reports = args?.reports;
+			const sources =
+				reports && reports.length > 0 ? ` · ${reports.length} report${reports.length === 1 ? "" : "s"}` : "";
+			return `spawn Worker${role ? ` · ${role}` : ""}${label}${group}${sources}`;
+		}
 		case "send":
 			return `send → ${args?.session ? name(args.session, NAME_MAX) : "?"}`;
 		case "wait":
@@ -56,6 +84,14 @@ function callLabel(op: VibeOp, args: VibeArgs | undefined, cut: boolean): string
 			return `kill ${args?.session ? name(args.session, NAME_MAX) : "?"}`;
 		case "list":
 			return "sessions";
+		case "flow":
+			return `flow ${args?.action ?? ""}`.trim();
+		case "report": {
+			const action = args?.action ?? "read";
+			const id = args?.id ? name(args.id, NAME_MAX) : "?";
+			const section = args?.section ? ` · ${name(args.section, 24)}` : "";
+			return `report ${action} ${id}${section}`;
+		}
 	}
 }
 
@@ -114,8 +150,8 @@ const STATE_COLOR: Record<VibeSessionState, string> = {
 };
 
 /**
- * One worker's "TV": identity head, cli badge and turn age, then its live trace or last activity.
- * `frozen`: the snapshot of a final result; a working worker keeps its trace but nothing animates
+ * One Worker's "TV": identity head, Worker badge and turn age, then its live trace or last activity.
+ * `frozen`: the snapshot of a final result; a working Worker keeps its trace but nothing animates
  * (a finished card that still moved would rewrite whatever terminal scrollback holds its rows).
  */
 function ScreenCard(props: {
@@ -138,9 +174,11 @@ function ScreenCard(props: {
 	];
 	if (screen.model) head.push({ s: "muted", t: ` ${cleanText(screen.model)}` });
 	const age = screen.turnStartedAt === undefined ? undefined : props.now - screen.turnStartedAt;
+	const role = roleLabel(screen.role);
 	const body: JSXNode[] = [
 		<row gap="sm">
-			<badge text={screen.cli} tone={tone} term={{ color: STATE_COLOR[screen.state] }} />
+			<badge text="Worker" tone={tone} term={{ color: STATE_COLOR[screen.state] }} />
+			{role ? <badge text={role} tone={tone} term={{ color: STATE_COLOR[screen.state] }} /> : undefined}
 			{age === undefined ? undefined : <elapsed age={age} format="short" stopped={live ? undefined : age} />}
 		</row>,
 	];
@@ -212,7 +250,7 @@ function callView(op: VibeOp, args: VibeArgs, state: ToolViewState): ToolView {
 		body: [
 			<Composer message={composerMessage(op, args)} />,
 			state.cancelled ? undefined : (
-				<spinner label={[{ s: "dim", t: op === "spawn" ? "booting CLI…" : "delivering…" }]} />
+				<spinner label={[{ s: "dim", t: op === "spawn" ? "starting Worker…" : "delivering…" }]} />
 			),
 		],
 		preview: { lines: 3 },
@@ -247,18 +285,22 @@ function resultView(
 		};
 	}
 	if (op === "spawn" || op === "send") {
+		const role = roleLabel(args?.role ?? details.spawned?.role);
+		const spawnHead: TspSpan[] = [
+			...vibeHead("spawn"),
+			{ t: " " },
+			{ s: "accent strong", t: "Worker" },
+			...(role ? [{ t: " " }, { s: "accent", t: role }] : []),
+			...(args?.group ? [{ t: " " }, { s: "muted", t: cleanText(args.group) }] : []),
+			{ t: " " },
+			{
+				s: "accent",
+				t: cleanText(details.spawned?.id ?? args?.name ?? ""),
+			},
+		];
 		const head: TspSpan[] =
 			op === "spawn"
-				? [
-						...vibeHead("spawn"),
-						{ t: " " },
-						{ s: "accent strong", t: details.spawned?.cli ?? args?.cli ?? "?" },
-						{ t: " " },
-						{
-							s: "accent",
-							t: cleanText(details.spawned?.id ?? args?.name ?? ""),
-						},
-					]
+				? spawnHead
 				: [...vibeHead("send →"), { t: " " }, { s: "accent", t: cleanText(args?.session ?? "?") }];
 		const ack: TspSpan =
 			op === "spawn"
@@ -292,6 +334,36 @@ function resultView(
 				frame: "line",
 				line: `vibe kill ${oneLine(id, NAME_MAX)}${cancelled ? " (in-flight turn cancelled)" : ""}`,
 			},
+		};
+	}
+	if (op === "flow") {
+		const text = resultText(result).trim();
+		const note = details.strategy
+			? `${details.strategy.requested}${details.strategy.readonly ? " · read-only" : ""}`
+			: undefined;
+		return {
+			label: vibeHead(label, note),
+			body: text ? <NoteText message={text} /> : undefined,
+			term: { look: "vibe", frame: "line", line, ...(note ? { gist: note } : {}) },
+		};
+	}
+	if (op === "report") {
+		const text = resultText(result).trim();
+		const report = details.report;
+		if (!report) {
+			return {
+				label: vibeHead(label),
+				body: text ? <NoteText message={text} /> : undefined,
+				term: { look: "vibe", frame: "line", line },
+			};
+		}
+		const action = report.action;
+		const section = report.section ? ` · ${oneLine(report.section, 24)}` : "";
+		const reportLabel = `report ${action} ${oneLine(report.id, NAME_MAX)}${section}`;
+		return {
+			label: vibeHead(reportLabel),
+			body: text ? <NoteText message={text} /> : undefined,
+			term: { look: "vibe", frame: "line", line: `vibe ${reportLabel}` },
 		};
 	}
 	const screens = details.screens;
@@ -347,9 +419,13 @@ export const vibeSendPresenter = vibePresenter("send");
 export const vibeWaitPresenter = vibePresenter("wait");
 export const vibeKillPresenter = vibePresenter("kill");
 export const vibeListPresenter = vibePresenter("list");
+export const vibeFlowPresenter = vibePresenter("flow");
+export const vibeReportPresenter = vibePresenter("report");
 
 registerToolPresenter("vibe_spawn", vibeSpawnPresenter);
 registerToolPresenter("vibe_send", vibeSendPresenter);
 registerToolPresenter("vibe_wait", vibeWaitPresenter);
 registerToolPresenter("vibe_kill", vibeKillPresenter);
 registerToolPresenter("vibe_list", vibeListPresenter);
+registerToolPresenter("vibe_flow", vibeFlowPresenter);
+registerToolPresenter("vibe_report", vibeReportPresenter);

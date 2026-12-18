@@ -1,0 +1,4 @@
+{{prompt}}
+
+Dependency results:
+{{dependencies}}

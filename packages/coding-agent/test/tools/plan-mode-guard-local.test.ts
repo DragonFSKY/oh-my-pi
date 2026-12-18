@@ -174,3 +174,43 @@ describe("local:// write and read agree for sessions without artifact wiring", (
 		}
 	});
 });
+
+describe("planFileOnly (Vibe Plan director write restriction)", () => {
+	const strictPlan: PlanModeState = { enabled: true, planFilePath: "local://PLAN.md", planFileOnly: true };
+	const ONLY_PLAN = /only the plan file/;
+
+	it("accepts only the designated plan URI and rejects other local files, cwd paths and agent:// messaging", async () => {
+		const session = makeSession({ artifactsDir: ARTIFACTS_DIR, planMode: strictPlan });
+		await expect(enforcePlanModeWrite(session, "local://PLAN.md", { op: "update" })).resolves.toBeUndefined();
+		await expect(enforcePlanModeWrite(session, "local:/PLAN.md", { op: "create" })).resolves.toBeUndefined();
+		for (const target of ["local://other-plan.md", "src/foo.ts", "agent://all", "agent://peer"]) {
+			await expect(enforcePlanModeWrite(session, target, { op: "update" })).rejects.toThrow(ONLY_PLAN);
+		}
+	});
+
+	it("WriteTool enforces the strict plan guard on handler-backed agent:// writes", async () => {
+		const session = makeSession({ artifactsDir: ARTIFACTS_DIR, planMode: strictPlan });
+		await expect(
+			new WriteTool(session).execute("strict-agent-write", { path: "agent://all", content: "hi" }),
+		).rejects.toThrow(ONLY_PLAN);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"rejects a designated plan file symlinked outside the local sandbox",
+		async () => {
+			const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "plan-guard-strict-"));
+			try {
+				const artifactsDir = path.join(tempDir, "artifacts");
+				const outside = path.join(tempDir, "outside");
+				await fs.mkdir(path.join(artifactsDir, "local"), { recursive: true });
+				await fs.mkdir(outside, { recursive: true });
+				await Bun.write(path.join(outside, "PLAN.md"), "# outside\n");
+				await fs.symlink(path.join(outside, "PLAN.md"), path.join(artifactsDir, "local", "PLAN.md"));
+				const session = makeSession({ artifactsDir, cwd: outside, planMode: strictPlan });
+				await expect(enforcePlanModeWrite(session, "local://PLAN.md", { op: "update" })).rejects.toThrow(ONLY_PLAN);
+			} finally {
+				await removeWithRetries(tempDir);
+			}
+		},
+	);
+});

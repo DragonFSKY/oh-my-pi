@@ -65,10 +65,12 @@ import { CollabController } from "../collab/controller";
 import type { CollabHost } from "../collab/host";
 import {
 	formatModelStringWithRouting,
+	getModelMatchPreferences,
 	type ResolvedModelRoleValue,
 	resolveExactModelIdentity,
 	resolveModelRoleValue,
 } from "../config/model-resolver";
+import { formatModelRoleAlias } from "../config/model-roles";
 import { layoutCell } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
@@ -120,11 +122,19 @@ import {
 } from "../eval/judgment-batch-events";
 import { onDownloadActivity } from "../downloads/activity";
 import { autosaveApprovedPlan, planSaveFileName } from "../plan-mode/plan-autosave";
-import { prePlanJournalData, readPrePlanJournalData } from "../plan-mode/journal";
+import {
+	prePlanJournalData,
+	preVibeJournalData,
+	readPrePlanJournalData,
+	readPreVibeJournalData,
+	readVibePlanPhase,
+	type VibePlanPhase,
+} from "../plan-mode/journal";
 import { resolvePlanModelTransition } from "../plan-mode/model-transition";
 import planFilenamePrompt from "../prompts/system/plan-filename.md" with { type: "text" };
 import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" with { type: "text" };
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
+import vibePlanApprovedPrompt from "../prompts/system/vibe-plan-approved.md" with { type: "text" };
 import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
@@ -186,6 +196,7 @@ import {
 import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
 import { listPlanFiles, readPlanFile, resolvePlanFilePath } from "../plan-mode/plan-files";
+import type { PlanModeState } from "../plan-mode/state";
 import { resolveToCwd } from "../tools/path-utils";
 import type { StreamFrameSource } from "../stream/paint-encoder";
 import { StreamPublisher } from "../stream/publisher";
@@ -256,6 +267,9 @@ import {
 	type VibeParentSession,
 	VibeSessionRegistry,
 } from "../vibe/runtime";
+import { DEFAULT_VIBE_STRATEGY, isVibeStrategy, type VibeStrategy } from "../vibe/strategy";
+import { cancelVibeCompare, runVibeCompareCommand } from "../vibe/compare";
+import { runVibeStatsCommand, runVibeStatusCommand } from "../vibe/stats";
 
 import type { VersionUpdate } from "./view-model/prompt/welcome";
 import type { HookSelectorSlider } from "./view-model/overlays/hook-selector";
@@ -1472,8 +1486,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	#guidedGoalInterviewActive = false;
 	#vibeModePreviousTools: string[] | undefined;
 	#vibeModeOwnerScope: VibeOwnerScope | undefined;
+	#vibeModePreviousModelState: PlanPreModelState | undefined;
+	/** Vibe Plan lifecycle phase; `"plan"` while planning (planModeEnabled also true), `"execute"` after approval. */
+	#vibePlanPhase: VibePlanPhase | undefined;
+	#vibeModePendingModelSwitch:
+		| {
+				model: Model;
+				thinkingLevel?: ConfiguredThinkingLevel;
+				baselineModel: Model | undefined;
+				baselineThinking: ConfiguredThinkingLevel | undefined;
+		  }
+		| undefined;
 	// In-flight #enterVibeMode: loop resets treat it as active, a concurrent /vibe awaits it.
-	#vibeModeEntry: Promise<void> | undefined;
+	#vibeModeEntry: Promise<boolean> | undefined;
 	// FIFO tail + synchronous count for concurrent /vibe skill dispatches, so later prompts cannot overtake.
 	#vibeSkillTail: Promise<void> = Promise.resolve();
 	#vibeSkillInFlight = 0;
@@ -3428,7 +3453,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		const goalBlocks = this.goalModeEnabled || this.goalModePaused;
 		switch (request?.mode) {
 			case "plan":
-				if (request.action === "exit") return this.planModeEnabled ? () => this.#exitPlanMode() : undefined;
+				if (request.action === "exit") {
+					if (!this.planModeEnabled) return undefined;
+					return this.vibeModeEnabled ? () => this.#exitVibePlanPhase() : () => this.#exitPlanMode();
+				}
 				if (request.action !== "enter") break;
 				if (this.planModeEnabled) return undefined;
 				if (!cfgPlanEnabled.get(this.session.settings)) {
@@ -3445,7 +3473,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (this.planModeEnabled) return conflict("plan");
 				if (this.preciseModeEnabled) return conflict("precise");
 				if (goalBlocks) return conflict("goal");
-				return () => this.#enterVibeMode();
+				return async () => {
+					await this.#enterVibeMode();
+				};
 			case "precise":
 				if (request.action === "exit") return this.preciseModeEnabled ? () => this.#exitPreciseMode() : undefined;
 				if (request.action !== "enter") break;
@@ -4531,6 +4561,88 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#notifyModeChanged();
 	}
 
+	#vibeScope(): VibeOwnerScope {
+		return this.#vibeModeOwnerScope ?? VibeSessionRegistry.global().ownerScope(this.#vibeParentSession());
+	}
+
+	#vibeStrategySummary(): string {
+		try {
+			const state = VibeSessionRegistry.global().getStrategyState(this.#vibeParentSession());
+			return state.requested === state.effective ? state.effective : `${state.effective} (${state.requested})`;
+		} catch {
+			return DEFAULT_VIBE_STRATEGY;
+		}
+	}
+
+	#vibeModeStatusText(base: string): string {
+		const phase = this.#vibePlanPhase === "plan" ? " · plan" : this.#vibePlanPhase === "execute" ? " · execute" : "";
+		return `${base} [${this.#vibeStrategySummary()}${phase}]`;
+	}
+
+	#vibeBaseTools(): string[] {
+		const tools = ["read"];
+		if (this.session.hasBuiltInTool("todo")) tools.push("todo");
+		return tools;
+	}
+
+	#vibePlanBaseTools(): string[] {
+		const tools = ["read"];
+		if (this.session.hasBuiltInTool("todo")) tools.push("todo");
+		if (this.session.hasBuiltInTool("write")) tools.push("write");
+		return tools;
+	}
+
+	#vibeJournalData(extra: Record<string, unknown> = {}): Record<string, unknown> {
+		const previous = this.#vibeModePreviousModelState;
+		const identity =
+			previous?.identity ?? (previous?.model ? formatModelStringWithRouting(previous.model) : undefined);
+		return {
+			previousTools: this.#vibeModePreviousTools,
+			...preVibeJournalData(identity ? { identity, thinkingLevel: previous?.thinkingLevel } : undefined),
+			...extra,
+		};
+	}
+
+	async #setVibeStrategy(strategy: VibeStrategy, reason?: string): Promise<boolean> {
+		try {
+			await VibeSessionRegistry.global().setStrategy(this.#vibeParentSession(), strategy, {
+				source: "command",
+				...(reason ? { reason } : {}),
+			});
+			this.lastAssistantUsage = undefined;
+			return true;
+		} catch (error) {
+			this.showWarning(`Failed to switch Vibe strategy: ${errorMessage(error)}`);
+			return false;
+		}
+	}
+
+	/** Cancel/settle active work and drop queued prompts so nothing replays across a mode boundary. */
+	async #quiesceForModeBoundary(options?: { abortTurn?: boolean }): Promise<void> {
+		await this.session.withQueueDrainPaused(async () => {
+			this.cancelPendingSubmission();
+			if (options?.abortTurn !== false && this.session.isStreaming) {
+				await this.session.abort({ reason: USER_INTERRUPT_LABEL });
+			}
+			this.session.clearQueue();
+			this.compactionQueuedMessages = [];
+			this.yieldCompaction = undefined;
+			await VibeSessionRegistry.global().quiesceScope(this.#vibeParentSession());
+		});
+	}
+
+	#clearVibePlanState(): void {
+		this.#hidePlanReview();
+		this.session.setPlanProposalHandler?.(null);
+		this.session.setPlanModeState(undefined);
+		this.planModeEnabled = false;
+		this.planModePlanFilePath = undefined;
+		this.#planModePreviousToolPresentation = undefined;
+		this.#planModePreviousModelState = undefined;
+		this.#planModeHasEntered = false;
+		this.#vibePlanPhase = undefined;
+	}
+
 	#updatePreciseModeStatus(): void {
 		this.statusLine.setModes({ precise: this.preciseModeEnabled });
 		this.#notifyModeChanged();
@@ -4563,6 +4675,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			// Restored workers resolve against this session's active model, not the settings default.
 			getActiveModelString: () =>
 				this.session.model ? formatModelStringWithRouting(this.session.model) : undefined,
+			getPlanModeState: () => this.session.getPlanModeState(),
 		};
 	}
 
@@ -4684,6 +4797,7 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	/** Apply any deferred model switch after the current stream ends. */
 	async flushPendingModelSwitch(): Promise<void> {
+		await this.#flushVibePendingModelSwitch();
 		const pending = this.#pendingModelSwitch;
 		this.#pendingModelSwitch = undefined;
 		this.#pendingPlanModelSwitch = false;
@@ -4700,7 +4814,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
 	}): Promise<void> {
-		if (this.planModeEnabled) {
+		if (this.planModeEnabled && !this.vibeModeEnabled) {
 			const previousModel = this.#planModePreviousModelState;
 			this.session.setPlanModeState(undefined);
 			try {
@@ -4727,12 +4841,21 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		if (this.vibeModeEnabled && !options?.preserveVibe) {
 			const ownerScope = this.#vibeModeOwnerScope;
+			if (this.planModeEnabled || this.#vibePlanPhase !== undefined) {
+				this.#clearVibePlanState();
+				if (ownerScope) {
+					VibeSessionRegistry.global().setReadOnlyLock(ownerScope, false, { reason: "mode-switch" });
+				}
+				this.#updatePlanModeStatus();
+			}
 			// The target session's tools are already restored; the snapshot belongs to the source: strip only vibe tools.
 			await this.session.removeVibeToolsPreservingActive();
 			this.session.setVibeModeState(undefined);
 			this.vibeModeEnabled = false;
 			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
+			this.#vibeModePreviousModelState = undefined;
+			this.#vibeModePendingModelSwitch = undefined;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
 				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
 			}
@@ -4804,13 +4927,80 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.session.goalRuntime.clearAccounting();
 		if (sessionContext.mode === "vibe") {
+			const planPhase = readVibePlanPhase(sessionContext.modeData);
+			const planFilePath =
+				typeof sessionContext.modeData?.planFilePath === "string"
+					? sessionContext.modeData.planFilePath
+					: undefined;
 			if (!preserveVibe) {
+				const preVibe = readPreVibeJournalData(sessionContext.modeData);
+				const previousModel = preVibe
+					? resolveExactModelIdentity(preVibe.identity, this.session.modelRegistry)
+					: undefined;
 				await this.#enterVibeMode({
 					persistModeChange: false,
 					previousTools: vibeToolsetLostToTeardown
 						? readPersistedToolNames(sessionContext.modeData?.previousTools)
 						: undefined,
+					previousModelState: preVibe
+						? {
+								...(previousModel ? { model: previousModel } : {}),
+								identity: preVibe.identity,
+								thinkingLevel: preVibe.thinkingLevel,
+							}
+						: undefined,
+					// A journaled selection that already landed (or a manual switch in the mode) is the user's;
+					// only a deferred switch that never ran is applied now.
+					preserveRestoredModel:
+						!preVibe ||
+						sessionContext.modeData?.vibeModelApplied !== false ||
+						this.#hasSelectionChangeSinceVibeEntry(),
+					plan: planPhase
+						? {
+								phase: planPhase,
+								planFilePath,
+								approvedPlanFilePath:
+									typeof sessionContext.modeData?.approvedPlanFilePath === "string"
+										? sessionContext.modeData.approvedPlanFilePath
+										: undefined,
+							}
+						: undefined,
 				});
+			} else if (planPhase === "plan") {
+				if (!this.planModeEnabled) {
+					await this.#enterVibePlanPhase({
+						persistModeChange: false,
+						planFilePath,
+						reentry: true,
+						quiesce: false,
+					});
+				} else {
+					const state = this.session.getPlanModeState();
+					if (state?.enabled) {
+						this.session.setPlanModeState({
+							...state,
+							...(planFilePath ? { planFilePath } : {}),
+							planFileOnly: true,
+						});
+					}
+					if (planFilePath) this.planModePlanFilePath = planFilePath;
+					VibeSessionRegistry.global().setReadOnlyLock(this.#vibeScope(), true, { reason: "plan" });
+				}
+			} else {
+				if (this.planModeEnabled || this.#vibePlanPhase === "plan") {
+					this.#clearVibePlanState();
+					await this.session.activateVibeTools(this.#vibeBaseTools());
+					VibeSessionRegistry.global().setReadOnlyLock(this.#vibeScope(), false, { reason: "restored" });
+					this.#updatePlanModeStatus();
+				}
+				this.#vibePlanPhase = planPhase === "execute" ? "execute" : undefined;
+				if (planPhase === "execute") {
+					const approvedPath =
+						typeof sessionContext.modeData?.approvedPlanFilePath === "string"
+							? sessionContext.modeData.approvedPlanFilePath
+							: planFilePath;
+					if (approvedPath) this.session.setPlanReferencePath(approvedPath);
+				}
 			}
 			return;
 		}
@@ -5671,6 +5861,78 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		return true;
 	}
+	/** Approve the native-reviewed plan: switch to Vibe Plan `"execute"`, keep director/strategy/workers, and direct execution. */
+	async #approveVibePlan(
+		planContent: string,
+		options: { planFilePath: string; reviewOwner: object },
+	): Promise<boolean> {
+		if (!this.vibeModeEnabled || this.#vibePlanPhase !== "plan" || !this.planModeEnabled) {
+			this.showWarning("Vibe Plan plan phase is not active.");
+			return false;
+		}
+		this.#hidePlanReview(options.reviewOwner);
+		await this.#quiesceForModeBoundary({ abortTurn: true });
+		const ownerScope = this.#vibeScope();
+		const priorPlanState = this.session.getPlanModeState();
+		try {
+			this.session.setPlanProposalHandler?.(null);
+			this.session.setPlanModeState(undefined);
+			this.planModeEnabled = false;
+			this.planModePlanFilePath = undefined;
+			this.#planModePreviousToolPresentation = undefined;
+			this.#planModePreviousModelState = undefined;
+			this.#planModeHasEntered = false;
+			this.#vibePlanPhase = "execute";
+			this.session.setPlanReferencePath(options.planFilePath);
+			this.session.markPlanReferenceSent();
+			VibeSessionRegistry.global().setReadOnlyLock(ownerScope, false, { reason: "approved" });
+			await this.session.activateVibeTools(this.#vibeBaseTools());
+		} catch (error) {
+			this.session.setPlanModeState(priorPlanState);
+			this.planModeEnabled = true;
+			this.planModePlanFilePath = options.planFilePath;
+			this.#vibePlanPhase = "plan";
+			this.session.setPlanProposalHandler?.(title => this.session.preparePlanForReview(title));
+			VibeSessionRegistry.global().setReadOnlyLock(ownerScope, true, { reason: "plan" });
+			try {
+				await this.session.activateVibeTools(this.#vibePlanBaseTools());
+			} catch (rollbackError) {
+				logger.warn("Failed to restore Vibe Plan tools after approval failure", {
+					error: String(rollbackError),
+				});
+			}
+			throw error;
+		}
+		this.lastAssistantUsage = undefined;
+		this.sessionManager.appendModeChange(
+			"vibe",
+			this.#vibeJournalData({
+				vibePlanPhase: "execute",
+				planFilePath: options.planFilePath,
+				approvedPlanFilePath: options.planFilePath,
+				vibeModelApplied: !this.#vibeModePendingModelSwitch,
+			}),
+		);
+		this.#updatePlanModeStatus();
+		this.showStatus(this.#vibeModeStatusText("Vibe plan approved"), feedback.state);
+		const approvedPrompt = prompt.render(vibePlanApprovedPrompt, {
+			planFilePath: options.planFilePath,
+			planContent,
+			todoAvailable: this.session.getActiveToolNames().includes("todo"),
+		});
+		if (this.session.isStreaming) {
+			await this.session.followUp(approvedPrompt, undefined, { synthetic: true });
+		} else {
+			try {
+				await this.session.prompt(approvedPrompt, { synthetic: true });
+			} catch (error) {
+				if (!(error instanceof AgentBusyError)) throw error;
+				await this.session.followUp(approvedPrompt, undefined, { synthetic: true });
+			}
+		}
+		return true;
+	}
+
 	async #abortPlanApprovalTurnSilently(): Promise<void> {
 		this.session.markPlanInternalAbortPending();
 		try {
@@ -5681,12 +5943,26 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handlePlanModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		if (this.vibeModeEnabled) {
+			if (this.planModeEnabled) {
+				await this.#exitVibePlanPhase();
+				return false;
+			}
+			if (!(await this.#enterVibePlanPhase())) return false;
+			if (!initialPrompt && !input?.richText?.length) return false;
+			const text = initialPrompt ?? "";
+			if (isKnownSkillCommand(this, text)) {
+				await invokeSkillCommandFromText(this, text, "steer", {
+					images: input?.images,
+					richText: input?.richText,
+					propagateErrors: true,
+				});
+				return true;
+			}
+			return this.#dispatchModePrompt(text, input);
+		}
 		if (this.goalModeEnabled || this.goalModePaused) {
 			this.showWarning("Exit goal mode first.");
-			return false;
-		}
-		if (this.vibeModeEnabled) {
-			this.showWarning("Exit vibe mode first.");
 			return false;
 		}
 		if (this.preciseModeEnabled) {
@@ -5753,12 +6029,42 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/**
-	 * `/vibe` toggle. Entering reduces the toolset to `read`, optional `todo` and the vibe tools with the director
-	 * context; exiting restores the previous toolset and kills every worker session.
+	 * `/vibe` toggle and strategy/plan entry. `/vibe [prompt]` keeps the toggle (active → exit); an explicit
+	 * strategy or `--plan` switches/enters without toggling off. Entering reduces the toolset to `read`, optional
+	 * `todo`, the vibe tools, and (in the plan phase) sandboxed plan-file `write` + native `propose`; exiting
+	 * restores the previous toolset and kills every worker session.
 	 */
-	async handleVibeModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+	async handleVibeModeCommand(
+		initialPrompt?: string,
+		input?: ModePromptInput,
+		strategy?: VibeStrategy,
+		plan?: boolean,
+	): Promise<boolean> {
+		if (strategy !== undefined && !isVibeStrategy(strategy)) {
+			this.showWarning(`Unknown Vibe strategy: ${String(strategy)}`);
+			return false;
+		}
+		const explicit = strategy !== undefined || plan === true;
 		if (this.vibeModeEnabled) {
-			await this.#exitVibeMode();
+			if (!explicit) {
+				await this.#exitVibeMode();
+				return false;
+			}
+			if (this.planModeEnabled) {
+				if (strategy !== undefined && !(await this.#switchVibeStrategy(strategy))) return false;
+				if (plan === true && strategy === undefined) {
+					this.showStatus(this.#vibeModeStatusText("Vibe plan mode active"), feedback.state);
+				}
+				return this.#dispatchVibePrompt(initialPrompt, input);
+			}
+			if (plan === true) {
+				if (!(await this.#enterVibePlanPhase({ strategy }))) return false;
+				return this.#dispatchVibePrompt(initialPrompt, input);
+			}
+			if (strategy !== undefined) {
+				if (!(await this.#switchVibeStrategy(strategy))) return false;
+				return this.#dispatchVibePrompt(initialPrompt, input);
+			}
 			return false;
 		}
 		if (this.planModeEnabled) {
@@ -5773,7 +6079,19 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
-		await this.#enterVibeMode();
+		if (
+			!(await this.#enterVibeMode({
+				strategy,
+				plan: plan === true ? { phase: "plan" } : undefined,
+			}))
+		) {
+			return false;
+		}
+		return this.#dispatchVibePrompt(initialPrompt, input);
+	}
+
+	/** Dispatch a Vibe mode prompt with the existing skill ordering and waiter/steer behavior. */
+	async #dispatchVibePrompt(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
 		if (!initialPrompt && !input?.richText?.length) return false;
 		const text = initialPrompt ?? "";
 		if (isKnownSkillCommand(this, text)) {
@@ -5813,6 +6131,34 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
+	async handleVibeStatsCommand(): Promise<void> {
+		await runVibeStatsCommand({
+			session: this.session,
+			output: text => this.showStatus(text),
+			warn: text => this.showWarning(text),
+			error: text => this.showError(text),
+		});
+	}
+
+	async handleVibeStatusCommand(): Promise<void> {
+		await runVibeStatusCommand({
+			session: this.session,
+			output: text => this.showStatus(text),
+			warn: text => this.showWarning(text),
+			error: text => this.showError(text),
+		});
+	}
+
+	async handleVibeCompareCommand(args: string): Promise<void> {
+		await runVibeCompareCommand({
+			session: this.session,
+			args,
+			output: text => this.showStatus(text),
+			warn: text => this.showWarning(text),
+			error: text => this.showError(text),
+		});
+	}
+
 	/**
 	 * Yield (bounded) until prior dispatches reserve their turn or a fresh waiter arms, so prompts keep their
 	 * order. `ignoreSkills` waits for plain submissions only: concurrent skills order through the tail chain.
@@ -5832,58 +6178,475 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #enterVibeMode(options?: { persistModeChange?: boolean; previousTools?: string[] }): Promise<void> {
-		if (this.vibeModeEnabled) return;
+	#resolveVibeRoleModel(): ResolvedModelRoleValue {
+		const configured = this.session.resolveRoleModelWithThinking("vibe");
+		if (configured.model || configured.warning) return configured;
+		const settings = this.session.settings;
+		return resolveModelRoleValue(formatModelRoleAlias("vibe"), this.session.modelRegistry.getAvailable(), {
+			settings,
+			matchPreferences: getModelMatchPreferences(settings),
+		});
+	}
+
+	/** Whether a model/effort change followed the last persisted vibe entry (applied switch or user choice). */
+	#hasSelectionChangeSinceVibeEntry(): boolean {
+		let inVibeMode = false;
+		let changed = false;
+		for (const entry of this.sessionManager.getBranch()) {
+			if (entry.type === "mode_change") {
+				inVibeMode = entry.mode === "vibe";
+				if (inVibeMode) changed = false;
+			} else if (inVibeMode && (entry.type === "model_change" || entry.type === "thinking_level_change")) {
+				changed = true;
+			}
+		}
+		return changed;
+	}
+
+	async #enterVibeMode(options?: {
+		persistModeChange?: boolean;
+		previousTools?: string[];
+		preserveRestoredModel?: boolean;
+		previousModelState?: PlanPreModelState;
+		strategy?: VibeStrategy;
+		plan?: {
+			phase: VibePlanPhase;
+			planFilePath?: string;
+			approvedPlanFilePath?: string;
+			reentry?: boolean;
+		};
+	}): Promise<boolean> {
+		if (this.vibeModeEnabled) return true;
 		// A concurrent /vibe joins the in-flight entry (and its failure) instead of dispatching on stale tools.
 		const inFlight = this.#vibeModeEntry;
 		if (inFlight) return inFlight;
-		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
-		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
-		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
-
-		const vibeRegistry = VibeSessionRegistry.global();
-		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
-		vibeRegistry.activateScope(ownerScope);
-		// A vibe -> vibe switch passes the target's recorded pre-vibe toolset (the live one is already reduced).
-		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
-		const vibeBaseTools = ["read"];
-		if (this.session.hasBuiltInTool("todo")) vibeBaseTools.push("todo");
-		const entry = (async () => {
-			await this.session.activateVibeTools(vibeBaseTools);
-			this.#vibeModePreviousTools = previousTools;
-			this.#vibeModeOwnerScope = ownerScope;
-			this.vibeModeEnabled = true;
-			// The injected context changes: suppress the predictable cache-miss marker on the next turn.
-			this.lastAssistantUsage = undefined;
-			this.session.setVibeModeState({ enabled: true });
-			if (this.session.isStreaming) await this.session.sendVibeModeContext({ deliverAs: "steer" });
-			this.#updateVibeModeStatus();
-			if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("vibe", { previousTools });
-			this.showStatus("Vibe mode enabled.", feedback.state);
-		})();
+		if (this.planModeEnabled) {
+			this.showWarning("Exit plan mode first.");
+			return false;
+		}
+		if (this.preciseModeEnabled) {
+			this.showWarning("Exit precise mode first.");
+			return false;
+		}
+		if (this.goalModeEnabled || this.goalModePaused) {
+			this.showWarning("Exit goal mode first.");
+			return false;
+		}
+		if (options?.plan?.phase === "plan" && !cfgPlanEnabled.get(this.session.settings)) {
+			this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
+			return false;
+		}
+		const entry = this.#activateVibeMode(options);
 		this.#vibeModeEntry = entry;
 		try {
-			await entry;
+			return await entry;
 		} finally {
 			if (this.#vibeModeEntry === entry) this.#vibeModeEntry = undefined;
 		}
 	}
 
+	async #activateVibeMode(options?: {
+		persistModeChange?: boolean;
+		previousTools?: string[];
+		preserveRestoredModel?: boolean;
+		previousModelState?: PlanPreModelState;
+		strategy?: VibeStrategy;
+		plan?: {
+			phase: VibePlanPhase;
+			planFilePath?: string;
+			approvedPlanFilePath?: string;
+			reentry?: boolean;
+		};
+	}): Promise<boolean> {
+		// A vibe -> vibe switch passes the target's recorded pre-vibe toolset (the live one is already reduced).
+		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
+		const currentModel = this.session.model;
+		const currentThinking = this.session.configuredThinkingLevel();
+		let previousModelState = options?.previousModelState;
+		if (!previousModelState && !options?.preserveRestoredModel) {
+			previousModelState = {
+				...(currentModel ? { model: currentModel, identity: formatModelStringWithRouting(currentModel) } : {}),
+				thinkingLevel: currentThinking,
+			};
+		}
+
+		let modelTouched = false;
+		let modelSwitchDeferred = false;
+		if (!options?.preserveRestoredModel) {
+			const resolved = this.#resolveVibeRoleModel();
+			if (!resolved.model) {
+				this.showWarning("Vibe model is unavailable. Set modelRoles.vibe to an available model.");
+				return false;
+			}
+			if (resolved.warning) {
+				this.showWarning(`Vibe model: ${resolved.warning}`);
+				return false;
+			}
+			const transition = resolvePlanModelTransition(currentModel, resolved, this.session.isStreaming);
+			if (transition.kind === "thinking") {
+				this.session.setThinkingLevel(transition.thinkingLevel);
+				modelTouched = true;
+			} else if (transition.kind === "apply" && transition.deferred) {
+				modelSwitchDeferred = true;
+				this.#vibeModePendingModelSwitch = {
+					model: transition.model,
+					thinkingLevel: transition.thinkingLevel,
+					baselineModel: currentModel,
+					baselineThinking: currentThinking,
+				};
+			} else if (transition.kind === "apply") {
+				modelTouched = true;
+				try {
+					await this.session.setModelTemporary(transition.model, transition.thinkingLevel);
+				} catch (error) {
+					await this.#rollbackVibeModelState(previousModelState);
+					this.showWarning(`Failed to switch to vibe model: ${errorMessage(error)}`);
+					return false;
+				}
+			}
+		}
+
+		const vibeRegistry = VibeSessionRegistry.global();
+		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
+		if (options?.strategy !== undefined) {
+			try {
+				await vibeRegistry.setStrategy(this.#vibeParentSession(), options.strategy, {
+					source: "command",
+					...(options.plan ? { reason: "plan" } : {}),
+				});
+			} catch (error) {
+				this.#vibeModePendingModelSwitch = undefined;
+				if (modelTouched) await this.#rollbackVibeModelState(previousModelState);
+				this.showWarning(`Failed to set Vibe strategy: ${errorMessage(error)}`);
+				return false;
+			}
+		}
+
+		const planRequested = options?.plan !== undefined;
+		const planPhase = options?.plan?.phase;
+		const planFilePath = planRequested ? (options?.plan?.planFilePath ?? (await this.#getPlanFilePath())) : undefined;
+		let previousPlanState: PlanModeState | undefined;
+		if (planPhase === "plan") {
+			previousPlanState = this.session.getPlanModeState();
+			this.session.setPlanModeState({
+				enabled: true,
+				planFilePath: planFilePath!,
+				workflow: previousPlanState?.workflow ?? "parallel",
+				reentry: options?.plan?.reentry ?? this.#planModeHasEntered,
+				planFileOnly: true,
+			});
+		}
+		const baseTools = planPhase === "plan" ? this.#vibePlanBaseTools() : this.#vibeBaseTools();
+		try {
+			await this.session.activateVibeTools(baseTools);
+		} catch (error) {
+			this.#vibeModePendingModelSwitch = undefined;
+			if (planPhase === "plan") this.session.setPlanModeState(previousPlanState);
+			if (modelTouched) await this.#rollbackVibeModelState(previousModelState);
+			throw error;
+		}
+		vibeRegistry.activateScope(ownerScope);
+		this.#vibeModePreviousTools = previousTools;
+		this.#vibeModeOwnerScope = ownerScope;
+		this.#vibeModePreviousModelState = previousModelState;
+		this.vibeModeEnabled = true;
+		this.#vibePlanPhase = planPhase;
+		// The injected context changes: suppress the predictable cache-miss marker on the next turn.
+		this.lastAssistantUsage = undefined;
+		this.session.setVibeModeState({ enabled: true });
+		if (planPhase === "plan") {
+			this.planModeEnabled = true;
+			this.planModePlanFilePath = planFilePath;
+			this.#planModePreviousToolPresentation = undefined;
+			this.#planModePreviousModelState = undefined;
+			this.#planModeHasEntered = true;
+			this.session.setPlanProposalHandler?.(title => this.session.preparePlanForReview(title));
+			vibeRegistry.setReadOnlyLock(ownerScope, true, { reason: "plan" });
+		} else if (planPhase === "execute") {
+			const approvedPath = options?.plan?.approvedPlanFilePath ?? planFilePath;
+			if (approvedPath) this.session.setPlanReferencePath(approvedPath);
+			vibeRegistry.setReadOnlyLock(ownerScope, false, { reason: "execute" });
+		}
+		if (this.session.isStreaming) {
+			if (planPhase === "plan") await this.session.sendPlanModeContext({ deliverAs: "steer" });
+			await this.session.sendVibeModeContext({ deliverAs: "steer" });
+		}
+		this.#updateVibeModeStatus();
+		if (planPhase === "plan") this.#updatePlanModeStatus();
+		if (options?.persistModeChange !== false) {
+			const journalExtra: Record<string, unknown> = {};
+			if (!options?.preserveRestoredModel) journalExtra.vibeModelApplied = !modelSwitchDeferred;
+			if (planPhase === "plan") {
+				journalExtra.vibePlanPhase = "plan";
+				journalExtra.planFilePath = planFilePath;
+				journalExtra.planApprovalRevoked = true;
+			} else if (planPhase === "execute") {
+				journalExtra.vibePlanPhase = "execute";
+				journalExtra.planFilePath = planFilePath;
+				const approvedPath = options?.plan?.approvedPlanFilePath ?? planFilePath;
+				if (approvedPath) journalExtra.approvedPlanFilePath = approvedPath;
+			}
+			this.sessionManager.appendModeChange("vibe", this.#vibeJournalData(journalExtra));
+		}
+		const baseNotice =
+			planPhase === "plan"
+				? `Vibe plan mode enabled [${this.#vibeStrategySummary()} · plan]. Plan file: ${planFilePath}`
+				: planPhase === "execute"
+					? `Vibe mode enabled [${this.#vibeStrategySummary()} · execute].`
+					: `Vibe mode enabled [${this.#vibeStrategySummary()}].`;
+		this.showStatus(baseNotice, feedback.state);
+		return true;
+	}
+
+	/** Enter or replan the Vibe Plan `"plan"` phase without switching the director off its Vibe role model. */
+	async #enterVibePlanPhase(options?: {
+		persistModeChange?: boolean;
+		planFilePath?: string;
+		reentry?: boolean;
+		quiesce?: boolean;
+		strategy?: VibeStrategy;
+	}): Promise<boolean> {
+		if (!this.vibeModeEnabled) return false;
+		if (this.planModeEnabled) return true;
+		if (!cfgPlanEnabled.get(this.session.settings)) {
+			this.showWarning("Plan mode is disabled. Enable it in settings (plan.enabled).");
+			return false;
+		}
+		if (this.session.restrictToolNames) {
+			this.showWarning("Vibe Plan is unavailable in a --no-tools session.");
+			return false;
+		}
+		const vibeRegistry = VibeSessionRegistry.global();
+		const ownerScope = this.#vibeScope();
+		// Stop new writes before cancelling what is already running.
+		vibeRegistry.setReadOnlyLock(ownerScope, true, { reason: "plan" });
+		const priorState = this.session.getPlanModeState();
+		let planStateSet = false;
+		try {
+			if (options?.quiesce !== false) await this.#quiesceForModeBoundary({ abortTurn: true });
+			if (options?.strategy !== undefined) {
+				// setStrategy refuses while the scope is read-only locked; no turns are live after quiesce.
+				vibeRegistry.setReadOnlyLock(ownerScope, false, { reason: "plan-strategy" });
+				const strategySet = await this.#setVibeStrategy(options.strategy, "plan");
+				vibeRegistry.setReadOnlyLock(ownerScope, true, { reason: "plan" });
+				if (!strategySet) {
+					vibeRegistry.setReadOnlyLock(ownerScope, false, { reason: "plan-failed" });
+					return false;
+				}
+			}
+			const planFilePath = options?.planFilePath ?? (await this.#getPlanFilePath());
+			this.session.setPlanModeState({
+				enabled: true,
+				planFilePath,
+				workflow: priorState?.workflow ?? "parallel",
+				reentry: options?.reentry ?? this.#planModeHasEntered,
+				planFileOnly: true,
+			});
+			planStateSet = true;
+			this.planModeEnabled = true;
+			this.planModePlanFilePath = planFilePath;
+			this.#planModePreviousToolPresentation = undefined;
+			this.#planModePreviousModelState = undefined;
+			this.#planModeHasEntered = true;
+			this.#vibePlanPhase = "plan";
+			this.session.setPlanProposalHandler?.(title => this.session.preparePlanForReview(title));
+			await this.session.activateVibeTools(this.#vibePlanBaseTools());
+			this.lastAssistantUsage = undefined;
+			if (this.session.isStreaming) await this.session.sendPlanModeContext({ deliverAs: "steer" });
+			if (options?.persistModeChange !== false) {
+				this.sessionManager.appendModeChange(
+					"vibe",
+					this.#vibeJournalData({
+						vibePlanPhase: "plan",
+						planFilePath,
+						planApprovalRevoked: true,
+						...(this.#vibeModePendingModelSwitch ? { vibeModelApplied: false } : {}),
+					}),
+				);
+			}
+			this.#updatePlanModeStatus();
+			this.showStatus(
+				`Vibe plan mode enabled [${this.#vibeStrategySummary()} · plan]. Plan file: ${planFilePath}`,
+				feedback.state,
+			);
+			return true;
+		} catch (error) {
+			if (planStateSet) {
+				this.session.setPlanProposalHandler?.(null);
+				this.session.setPlanModeState(priorState);
+				this.planModeEnabled = false;
+				this.planModePlanFilePath = undefined;
+				this.#vibePlanPhase = undefined;
+				this.#planModeHasEntered = false;
+			}
+			vibeRegistry.setReadOnlyLock(ownerScope, false, { reason: "plan-failed" });
+			throw error;
+		}
+	}
+
+	/** Exit an unapproved Vibe Plan `"plan"` phase back to plain Vibe; never executes or approves the draft. */
+	async #exitVibePlanPhase(): Promise<void> {
+		if (!this.vibeModeEnabled || !this.planModeEnabled) return;
+		this.#hidePlanReview();
+		await this.#quiesceForModeBoundary({ abortTurn: true });
+		const ownerScope = this.#vibeScope();
+		this.session.setPlanProposalHandler?.(null);
+		this.session.setPlanModeState(undefined);
+		this.planModeEnabled = false;
+		this.planModePlanFilePath = undefined;
+		this.#planModePreviousToolPresentation = undefined;
+		this.#planModePreviousModelState = undefined;
+		this.#planModeHasEntered = false;
+		this.#vibePlanPhase = undefined;
+		VibeSessionRegistry.global().setReadOnlyLock(ownerScope, false, { reason: "plan-exit" });
+		await this.session.activateVibeTools(this.#vibeBaseTools());
+		this.lastAssistantUsage = undefined;
+		this.sessionManager.appendModeChange("vibe", this.#vibeJournalData({ planApprovalRevoked: true }));
+		this.#updatePlanModeStatus();
+		this.showStatus(`Vibe plan mode disabled [${this.#vibeStrategySummary()}].`, feedback.state);
+	}
+
+	async #switchVibeStrategy(strategy: VibeStrategy): Promise<boolean> {
+		if (!this.vibeModeEnabled) return false;
+		if (this.session.isStreaming || this.session.isCompacting) {
+			this.showWarning("Cannot switch Vibe strategy while a turn is running.");
+			return false;
+		}
+		await VibeSessionRegistry.global().quiesceScope(this.#vibeParentSession());
+		const scope = this.#vibeScope();
+		const wasLocked = VibeSessionRegistry.global().isReadOnlyLocked(scope);
+		let switched = false;
+		if (wasLocked) VibeSessionRegistry.global().setReadOnlyLock(scope, false, { reason: "strategy-switch" });
+		try {
+			switched = await this.#setVibeStrategy(strategy);
+		} finally {
+			if (wasLocked) VibeSessionRegistry.global().setReadOnlyLock(scope, true, { reason: "plan" });
+		}
+		if (!switched) return false;
+		this.showStatus(this.#vibeModeStatusText(`Vibe strategy: ${strategy}`), feedback.state);
+		return true;
+	}
+
+	async #restoreVibePreviousModel(prev: PlanPreModelState, deferWhileStreaming = true): Promise<void> {
+		if (!prev.model) return;
+		const current = this.session.model;
+		if (
+			current &&
+			(routedModelsAreEqual(current, prev.model) ||
+				(prev.identity !== undefined && formatModelStringWithRouting(current) === prev.identity))
+		) {
+			// Same model: setModelTemporary() would reset provider-side sessions.
+			this.session.setThinkingLevel(prev.thinkingLevel);
+			return;
+		}
+		if (deferWhileStreaming && this.session.isStreaming) {
+			this.#vibeModePendingModelSwitch = {
+				model: prev.model,
+				thinkingLevel: prev.thinkingLevel,
+				baselineModel: current,
+				baselineThinking: this.session.configuredThinkingLevel(),
+			};
+			return;
+		}
+		await this.session.setModelTemporary(prev.model, prev.thinkingLevel);
+	}
+
+	async #rollbackVibeModelState(target: PlanPreModelState | undefined, deferWhileStreaming = true): Promise<void> {
+		if (!target?.model) return;
+		const current = this.session.model;
+		const sameModel = current !== undefined && routedModelsAreEqual(current, target.model);
+		if (sameModel && this.session.configuredThinkingLevel() === target.thinkingLevel) return;
+		try {
+			await this.#restoreVibePreviousModel(target, deferWhileStreaming);
+		} catch (error) {
+			logger.warn("Failed to roll back vibe model state", { error: String(error) });
+		}
+	}
+
+	async #flushVibePendingModelSwitch(): Promise<void> {
+		const pending = this.#vibeModePendingModelSwitch;
+		if (!pending) return;
+		this.#vibeModePendingModelSwitch = undefined;
+		if (!this.vibeModeEnabled) return;
+		const current = this.session.model;
+		const baselineSame =
+			(pending.baselineModel === undefined
+				? current === undefined
+				: current !== undefined && routedModelsAreEqual(current, pending.baselineModel)) &&
+			this.session.configuredThinkingLevel() === pending.baselineThinking;
+		// The user picked a model or effort during the turn: keep their choice.
+		if (!baselineSame) return;
+		try {
+			await this.session.setModelTemporary(pending.model, pending.thinkingLevel);
+		} catch (error) {
+			this.showWarning(`Failed to switch to vibe model after streaming: ${errorMessage(error)}`);
+		}
+	}
+
 	async #exitVibeMode(): Promise<void> {
 		if (!this.vibeModeEnabled) return;
-		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
+		this.#vibeModePendingModelSwitch = undefined;
+		const hadPlan = this.planModeEnabled || this.#vibePlanPhase !== undefined;
+		if (hadPlan) this.#hidePlanReview();
 		let killed = 0;
+		// Drain paused: a queued message must not restart on the still-live vibe tools (#8326).
 		await this.session.withQueueDrainPaused(async () => {
-			if (this.session.isStreaming) await this.session.abort();
-			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
-			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
-			this.session.setVibeModeState(undefined);
+			if (this.session.isStreaming) {
+				if (hadPlan) await this.session.abort({ reason: USER_INTERRUPT_LABEL });
+				else await this.session.abort();
+			}
+			if (hadPlan) {
+				this.session.clearQueue();
+				this.compactionQueuedMessages = [];
+				this.yieldCompaction = undefined;
+				await VibeSessionRegistry.global().quiesceScope(this.#vibeParentSession());
+			}
+			const vibeModelState = this.session.model
+				? {
+						model: this.session.model,
+						identity: formatModelStringWithRouting(this.session.model),
+						thinkingLevel: this.session.configuredThinkingLevel(),
+					}
+				: undefined;
+			if (this.#vibeModePreviousModelState) {
+				try {
+					await this.#restoreVibePreviousModel(this.#vibeModePreviousModelState, false);
+				} catch (error) {
+					await this.#rollbackVibeModelState(vibeModelState, false);
+					throw error;
+				}
+			}
+			try {
+				killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
+				await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
+				this.session.setVibeModeState(undefined);
+			} catch (error) {
+				await this.#rollbackVibeModelState(vibeModelState, false);
+				throw error;
+			}
+			if (hadPlan) {
+				this.session.setPlanProposalHandler?.(null);
+				this.session.setPlanModeState(undefined);
+				this.planModeEnabled = false;
+				this.planModePlanFilePath = undefined;
+				this.#planModePreviousToolPresentation = undefined;
+				this.#planModePreviousModelState = undefined;
+				this.#planModeHasEntered = false;
+				this.#vibePlanPhase = undefined;
+				if (this.#vibeModeOwnerScope) {
+					VibeSessionRegistry.global().setReadOnlyLock(this.#vibeModeOwnerScope, false, { reason: "mode-exit" });
+				}
+			}
 		});
 		this.vibeModeEnabled = false;
 		this.#vibeModePreviousTools = undefined;
 		this.#vibeModeOwnerScope = undefined;
+		this.#vibeModePreviousModelState = undefined;
+		this.#vibeModePendingModelSwitch = undefined;
+		this.#vibePlanPhase = undefined;
 		this.lastAssistantUsage = undefined;
 		this.#updateVibeModeStatus();
+		if (hadPlan) this.#updatePlanModeStatus();
 		this.showStatus(
 			killed > 0
 				? `Vibe mode disabled. Killed ${killed} worker session${killed === 1 ? "" : "s"}.`
@@ -6294,6 +7057,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const abortTurn = options?.abortTurn !== false;
 		const originSessionId = this.sessionManager.getSessionId();
+		const vibePlan = this.vibeModeEnabled && this.#vibePlanPhase === "plan";
 
 		// An internal abort so the model does not keep re-submitting the plan while the review shows.
 		if (abortTurn) await this.#abortPlanApprovalTurnSilently();
@@ -6315,19 +7079,30 @@ export class InteractiveMode implements InteractiveModeContext {
 		// The next planning turn must target the plan just reviewed: promote its path into plan-mode state.
 		const planState = this.session.getPlanModeState();
 		if (planState?.enabled && planState.planFilePath !== planFilePath) {
-			this.session.setPlanModeState({ ...planState, planFilePath });
-			this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
+			this.session.setPlanModeState({ ...planState, planFilePath, ...(vibePlan ? { planFileOnly: true } : {}) });
+			if (vibePlan) {
+				this.sessionManager.appendModeChange(
+					"vibe",
+					this.#vibeJournalData({
+						vibePlanPhase: "plan",
+						planFilePath,
+						planApprovalRevoked: true,
+					}),
+				);
+			} else {
+				this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
+			}
 			// Reported only once committed: the next planning turn reads this state.
 			this.#notifyModeChanged();
 		}
 
 		// Model-tier slider picking the role model that executes the plan: starts on `default`, hidden for one tier.
-		const cycle = this.session.getRoleModelCycle(cfgCycleOrder.get(this.session.settings));
+		const cycle = vibePlan ? undefined : this.session.getRoleModelCycle(cfgCycleOrder.get(this.session.settings));
 		const defaultTierIndex = cycle ? cycle.models.findIndex(entry => entry.role === "default") : -1;
 		const startTierIndex = defaultTierIndex >= 0 ? defaultTierIndex : (cycle?.currentIndex ?? 0);
 		let selectedTierIndex = startTierIndex;
 		const slider: HookSelectorSlider | undefined =
-			cycle && cycle.models.length > 1
+			!vibePlan && cycle && cycle.models.length > 1
 				? {
 						caption: "continue with",
 						index: startTierIndex,
@@ -6348,6 +7123,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		// keep Refine (an extension brings its own feedback).
 		const restoredModel = this.#planModePreviousModelState?.model ?? this.session.model;
 		const choicesAt = (tierIndex: number): { options: PlanReviewOption[]; choices: PlanReviewOverlayChoice[] } => {
+			if (vibePlan) {
+				// Combined Vibe Plan keeps this session/context: no clear or compaction is offered (or silently substituted).
+				return {
+					options: [
+						{ id: "keep", label: "Approve and keep context", disabled: false },
+						{ id: "refine", label: "Refine plan", disabled: false },
+						{ id: "save", label: "Save", disabled: false },
+					],
+					choices: [
+						{
+							id: "keep",
+							label: "Approve and keep context",
+							detail: "Keep this Vibe session and direct workers to execute",
+						},
+					],
+				};
+			}
 			const keep = this.#planKeepContextChoice(slider ? cycle!.models[tierIndex]?.model : restoredModel);
 			return {
 				options: [
@@ -6498,7 +7290,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const requestDelivered = Promise.withResolvers<void>();
 		const choicePromise = this.showPlanReview(
 			planContent,
-			"Plan mode - next step",
+			vibePlan ? "Vibe Plan - next step" : "Plan mode - next step",
 			initialChoices.choices,
 			{
 				helpText,
@@ -6561,27 +7353,40 @@ export class InteractiveMode implements InteractiveModeContext {
 					closePlanReview();
 					return;
 				}
-				// Approval applies the tier after restoring the pre-plan model; only a shown slider
-				// counts, and a tier matching the restore (model and effective thinking level) is implicit.
-				const restoredState = this.#planModePreviousModelState;
-				const restoredIndex =
-					cycle && restoredState?.model
-						? cycle.models.findIndex(entry => {
-								if (!routedModelsAreEqual(entry.model, restoredState.model)) return false;
-								if (!entry.explicitThinkingLevel) return true;
-								return entry.thinkingLevel === restoredState.thinkingLevel;
-							})
-						: -1;
-				const executionModel =
-					slider && cycle && selectedTierIndex !== restoredIndex ? cycle.models[selectedTierIndex] : undefined;
-				const executionDispatched = await this.#approvePlan(latestPlanContent, {
-					planFilePath,
-					title: details.title,
-					preserveContext: choice !== "execute",
-					compactBeforeExecute: choice === "compact",
-					executionModel,
-					reviewOwner: pending,
-				});
+				let executionDispatched = false;
+				if (vibePlan) {
+					if (choice !== "keep") {
+						this.showWarning("Unsupported plan review choice for Vibe Plan.");
+						closePlanReview();
+						return;
+					}
+					executionDispatched = await this.#approveVibePlan(latestPlanContent, {
+						planFilePath,
+						reviewOwner: pending,
+					});
+				} else {
+					// Approval applies the tier after restoring the pre-plan model; only a shown slider
+					// counts, and a tier matching the restore (model and effective thinking level) is implicit.
+					const restoredState = this.#planModePreviousModelState;
+					const restoredIndex =
+						cycle && restoredState?.model
+							? cycle.models.findIndex(entry => {
+									if (!routedModelsAreEqual(entry.model, restoredState.model)) return false;
+									if (!entry.explicitThinkingLevel) return true;
+									return entry.thinkingLevel === restoredState.thinkingLevel;
+								})
+							: -1;
+					const executionModel =
+						slider && cycle && selectedTierIndex !== restoredIndex ? cycle.models[selectedTierIndex] : undefined;
+					executionDispatched = await this.#approvePlan(latestPlanContent, {
+						planFilePath,
+						title: details.title,
+						preserveContext: choice !== "execute",
+						compactBeforeExecute: choice === "compact",
+						executionModel,
+						reviewOwner: pending,
+					});
+				}
 				if (executionDispatched) this.#planReviewAnnotationState.delete(annotationStateKey);
 			} catch (error) {
 				this.showError(`Failed to finalize approved plan: ${errorMessage(error)}`);
@@ -6712,6 +7517,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
+		cancelVibeCompare("interactive mode stopped");
 		this.#cancelStartupBackground?.();
 		this.#wrappedLoad?.abort();
 		this.#wrappedLoad = undefined;

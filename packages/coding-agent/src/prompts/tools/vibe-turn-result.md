@@ -1,19 +1,19 @@
-<vibe-turn session="{{id}}" cli="{{cli}}" turn="{{turn}}" status="{{status}}" duration="{{duration}}"{% if model %} model="{{model}}"{% endif %}>
-<activity tool-calls="{{toolCount}}" requests="{{requests}}">
+<vibe-turn session="{{id}}" turn="{{turn}}" status="{{status}}"{% if escalated %} escalated="true"{% endif %}{% if not alive %} dead="true"{% endif %}>
+{% if error %}
+<error>{{error}}</error>
+{% endif %}
+{{response}}
+{% if escalated and trace %}
+<activity>
 {% for entry in trace %}
-- {{ entry }}
+- {{entry}}
 {% endfor %}
 {% if traceOverflow %}
 - … {{traceOverflow}} earlier tool call(s) not shown
 {% endif %}
 </activity>
-<response{% if responseTruncated %} truncated="true" full-output="agent://{{id}}"{% endif %}>
-{{response}}
-</response>
-{% if error %}
-<error>{{error}}</error>
 {% endif %}
-{% if alive %}
-Session `{{id}}` is idle and retains this conversation — continue it with vibe_send. Transcript: history://{{id}}
+{% if responseTruncated %}
+(truncated{% if published and status == "completed" and not error %}; full output: agent://{{id}}{% else %}; full turn: history://{{id}}?turns=-1{% endif %})
 {% endif %}
 </vibe-turn>

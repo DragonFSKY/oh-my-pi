@@ -8,14 +8,13 @@ import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
-import type { VibeCli } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
 /** Spawn one worker and capture the ExecutorOptions the vibe path hands the executor. */
-async function spawnAndCaptureOptions(cli: VibeCli, settings: Settings, name?: string): Promise<ExecutorOptions> {
+async function spawnAndCaptureOptions(settings: Settings, name?: string): Promise<ExecutorOptions> {
 	const captured = Promise.withResolvers<ExecutorOptions>();
 	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 		captured.resolve(options);
@@ -24,7 +23,6 @@ async function spawnAndCaptureOptions(cli: VibeCli, settings: Settings, name?: s
 
 	const registry = VibeSessionRegistry.global();
 	await registry.spawn(vibeParent(new AsyncJobManager({ onJobComplete: () => {} }), { settings }), {
-		cli,
 		name,
 		prompt: "work",
 	});
@@ -39,33 +37,29 @@ describe("vibe worker spawn options", () => {
 	});
 
 	it.each([
-		["good", "task", "anthropic/sonnet", undefined],
-		["fast", "smol", "fast/hy3", undefined],
-		["good", "task", "anthropic/sonnet", "openai-codex/sol"],
+		["anthropic/sonnet", undefined],
+		["anthropic/sonnet", "openai-codex/sol"],
 	] as const)(
-		"preserves the %s worker's routing role unless a concrete override replaces it (%s)",
-		async (cli, role, model, override) => {
+		"routes workers through the task role unless a concrete override replaces it (%s)",
+		async (model, override) => {
 			const options = await spawnAndCaptureOptions(
-				cli,
 				Settings.isolated({
-					modelRoles: { default: "anthropic/opus", [role]: model },
+					modelRoles: { default: "anthropic/opus", task: model },
 					...(override && { "task.agentModelOverrides": { task: override } }),
 				}),
 			);
 			expect(options.modelOverride).toEqual([override ?? model]);
-			expect(options.modelRole).toBe(override ? undefined : role);
+			expect(options.modelRole).toBe(override ? undefined : "task");
 		},
 	);
 
 	it("restricts the first spawn to the worker agent's account pool, as revival does", async () => {
 		// Without it a worker runs unrestricted until it is parked and revived.
 		const options = await spawnAndCaptureOptions(
-			"good",
 			Settings.isolated({
 				modelRoles: { default: "anthropic/opus", task: "anthropic/sonnet" },
 				"task.agentAccountPools": {
 					task: { anthropic: ["email:a@example.com|org:org-a"] },
-					sonic: { anthropic: [] },
 				},
 			}),
 		);
@@ -106,7 +100,6 @@ describe("vibe worker spawn options", () => {
 			});
 
 			const { id } = await VibeSessionRegistry.global().spawn(parent, {
-				cli: "good",
 				name: "Worker",
 				prompt: "work",
 			});
@@ -137,6 +130,6 @@ describe("vibe worker spawn options", () => {
 		["!!!", "GeneratedWorker"],
 	])("sanitizes a custom worker name (%s), falling back when empty", async (name, id) => {
 		vi.spyOn(nameGenerator, "generateTaskName").mockReturnValue("GeneratedWorker");
-		expect((await spawnAndCaptureOptions("good", Settings.isolated(), name)).id).toBe(id);
+		expect((await spawnAndCaptureOptions(Settings.isolated(), name)).id).toBe(id);
 	});
 });

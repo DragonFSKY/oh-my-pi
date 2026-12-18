@@ -33,7 +33,7 @@ describe("vibe_send attribution", () => {
 			return finishedVibeRun(options);
 		});
 		const registry = VibeSessionRegistry.global();
-		const spawned = await registry.spawn(parent, { cli: "fast", prompt: "initial work" });
+		const spawned = await registry.spawn(parent, { prompt: "initial work" });
 		const steer = vi.fn(async () => {});
 		AgentRegistry.global().register({
 			id: spawned.id,

@@ -52,6 +52,7 @@ import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { isTinyLocalModelKey } from "../../tiny/models";
 import { tinyTitleClient } from "../../tiny/title-client";
+import { VIBE_STRATEGIES } from "../../vibe/strategy";
 import { resolveReadPath } from "../../tools/path-utils";
 import { vocalizer } from "../../tts/vocalizer";
 import { type AttachmentLoad, collapsesPaste } from "../../ui/composer/attachments";
@@ -224,6 +225,7 @@ const OMP_STATUS_LINE_RE = /^\s*in:\s+\d+\s+out:\s+\d+(?:\s+cache\s+\S+)?\s+t:\s
 const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
 	"vibe",
+	...VIBE_STRATEGIES.map(strategy => `vibe-${strategy}`),
 	"precise",
 	"goal",
 	"guided-goal",

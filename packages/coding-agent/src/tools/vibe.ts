@@ -8,6 +8,8 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import vibeKillDescription from "../prompts/tools/vibe-kill.md" with { type: "text" };
 import vibeListDescription from "../prompts/tools/vibe-list.md" with { type: "text" };
 import vibeSendDescription from "../prompts/tools/vibe-send.md" with { type: "text" };
+import vibeFlowDescription from "../prompts/tools/vibe-flow.md" with { type: "text" };
+import vibeReportDescription from "../prompts/tools/vibe-report.md" with { type: "text" };
 import vibeSpawnDescription from "../prompts/tools/vibe-spawn.md" with { type: "text" };
 import vibeWaitDescription from "../prompts/tools/vibe-wait.md" with { type: "text" };
 import { VibeSessionRegistry } from "../vibe/runtime";
@@ -15,7 +17,15 @@ import type { VibeScreenSnapshot, VibeToolDetails, VibeWaitOutcome } from "./det
 import type { Tool, ToolSession } from "./index";
 import { ToolError } from "./tool-errors";
 
-export const VIBE_TOOL_NAMES = ["vibe_spawn", "vibe_send", "vibe_wait", "vibe_kill", "vibe_list"] as const;
+/** Director-visible Vibe tools; `vibe_wait` stays exported for lower-level compatibility and old sessions. */
+export const VIBE_TOOL_NAMES = [
+	"vibe_spawn",
+	"vibe_send",
+	"vibe_kill",
+	"vibe_list",
+	"vibe_flow",
+	"vibe_report",
+] as const;
 
 /**
  * The worker registry every vibe call goes through. Sessions that only advertise vibe tools
@@ -29,12 +39,24 @@ function vibeRegistry(session: ToolSession): VibeSessionRegistry {
 	return VibeSessionRegistry.global();
 }
 
+const VIBE_GROUP_KEY = /^[A-Za-z0-9._-]{1,48}$/;
+
 const vibeSpawnSchema = type({
-	cli: type("'fast' | 'good'").describe(
-		"worker flavor: fast = low-latency model for mechanical work; good = strong model for hard work",
-	),
 	"name?": type("string <= 48").describe("optional session name; generated when omitted"),
-	prompt: type("string > 0").describe("first instruction; the worker starts with no other context"),
+	"group?": type("string")
+		.narrow(group => VIBE_GROUP_KEY.test(group))
+		.describe(
+			"optional batch key (1-48 letters, digits, '.', '_' or '-'): same-turn spawns sharing a group deliver their first-turn results together once on normal completion; failures and BLOCKED/NEEDS_DECISION results deliver immediately; vibe_send turns never merge",
+		),
+	"role?": type("'explorer' | 'builder' | 'reviewer'").describe(
+		"optional workflow role in the director strategy: explorer = read-only investigation; builder = authorized implementation; reviewer = read-only counterexample review. Roles are responsibilities, not model tiers; omit for a legacy worker",
+	),
+	"reports?": type("string[]").describe(
+		"optional fixed same-scope report IDs whose snapshots are inlined into this worker's first brief. Only those snapshots are shared and no cross-session history or transcript access is granted",
+	),
+	prompt: type("string > 0").describe(
+		"first instruction; the Worker starts blank, with only this brief, any selected report snapshots, and role instructions",
+	),
 });
 
 const vibeSendSchema = type({
@@ -52,6 +74,32 @@ const vibeKillSchema = type({
 });
 
 const vibeListSchema = type({});
+
+const vibeFlowTaskSchema = type({
+	id: type("string > 0"),
+	prompt: type("string > 0"),
+	"name?": type("string"),
+	"dependsOn?": type("string[]"),
+	"group?": type("string"),
+});
+
+const vibeFlowSchema = type({
+	action: type("'add' | 'list'").describe("add a validated task DAG or list flow tasks"),
+	"tasks?": vibeFlowTaskSchema.array(),
+});
+
+const vibeReportSchema = type({
+	action: type("'read' | 'accept' | 'reject'").describe(
+		"read an archived report (full or one section) or record a one-time director verdict on a Builder report",
+	),
+	id: type("string > 0").describe("fixed report id from a delivered worker turn"),
+	"section?": type("string").describe(
+		"for action=read: optional standalone English heading SUMMARY, FACTS, EVIDENCE, ASSUMPTIONS, COUNTEREXAMPLES, UNKNOWN, or DECISION to expand only that section",
+	),
+	"evidence?": type("string").describe(
+		"required for accept/reject: non-empty external evidence of what the director verified; records a verdict only and never grants permission or plan approval",
+	),
+});
 
 /** Most recent killed ids named in `vibe_list`'s trailing line; older ones fold into `+N more`. */
 const KILLED_IDS_LISTED = 8;
@@ -86,7 +134,7 @@ export class VibeSpawnTool implements AgentTool<typeof vibeSpawnSchema, VibeTool
 	readonly name = "vibe_spawn";
 	readonly approval = "exec" as const;
 	readonly label = "Vibe Spawn";
-	readonly summary = "Start a persistent fast/good worker session";
+	readonly summary = "Start a persistent Worker session";
 	readonly description = prompt.render(vibeSpawnDescription);
 	readonly parameters = vibeSpawnSchema;
 	readonly strict = true;
@@ -94,9 +142,30 @@ export class VibeSpawnTool implements AgentTool<typeof vibeSpawnSchema, VibeTool
 
 	async execute(_toolCallId: string, params: typeof vibeSpawnSchema.infer): Promise<AgentToolResult<VibeToolDetails>> {
 		const { id, jobId } = await vibeRegistry(this.session).spawn(this.session, params);
+		const groupKey = typeof params.group === "string" && VIBE_GROUP_KEY.test(params.group) ? params.group : undefined;
+		const group = groupKey ? ` in group \`${groupKey}\`` : "";
+		const roleName = params.role;
+		const role = roleName ? ` · role ${roleName}` : "";
+		const reportIds = params.reports;
+		const sources =
+			reportIds && reportIds.length > 0
+				? ` · ${reportIds.length} selected report snapshot${reportIds.length === 1 ? "" : "s"}`
+				: "";
+		const delivery = groupKey
+			? "Group results arrive together; blockers and failures arrive immediately."
+			: "The turn result will be delivered when it finishes — keep directing other sessions meanwhile.";
 		return textResult(
-			`Spawned ${params.cli} session \`${id}\` (turn job \`${jobId}\`). The turn result will be delivered when it finishes — keep directing other sessions meanwhile. Continue this one with vibe_send \`${id}\`.`,
-			{ op: "spawn", ...wallOf(this.session), spawned: { id, cli: params.cli, jobId } },
+			`Spawned Worker session \`${id}\`${role}${group}${sources} (turn job \`${jobId}\`). ${delivery} Continue this one with vibe_send \`${id}\`.`,
+			{
+				op: "spawn",
+				...wallOf(this.session),
+				spawned: {
+					id,
+					jobId,
+					...(roleName ? { role: roleName } : {}),
+					...(reportIds && reportIds.length > 0 ? { reports: reportIds } : {}),
+				},
+			},
 		);
 	}
 }
@@ -189,7 +258,7 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 			lines.push(`Still running: ${outcome.stillRunning.map(id => `\`${id}\``).join(", ")}.`);
 		}
 		if (outcome.timedOut) {
-			lines.push("Wait window elapsed before any turn settled — re-issue vibe_wait to keep waiting.");
+			lines.push("Wait window elapsed. Pending results will arrive automatically.");
 		}
 		const result = textResult(lines.join("\n").trimEnd(), details);
 		// A pure "still waiting" frame is noise once a newer wait exists.
@@ -228,19 +297,25 @@ export class VibeListTool implements AgentTool<typeof vibeListSchema, VibeToolDe
 	constructor(readonly session: ToolSession) {}
 
 	async execute(): Promise<AgentToolResult<VibeToolDetails>> {
+		const registry = vibeRegistry(this.session);
+		const strategy = registry.getStrategyState(this.session);
 		const { screens, hiddenKilled } = wallOf(this.session);
-		const lines = screens.map(screen =>
-			[
-				`- \`${screen.id}\` [${screen.cli}] ${screen.state}`,
-				`${screen.turns} turn${screen.turns === 1 ? "" : "s"}`,
-				screen.queued > 0 && `${screen.queued} queued`,
-				screen.model,
-				screen.lastActivity && `last: ${screen.lastActivity}`,
-			]
-				.filter(Boolean)
-				.join(" · "),
-		);
-		if (lines.length === 0) {
+		const showStrategy = strategy.effective !== "director" || strategy.readonly;
+		const lines = [
+			...(showStrategy ? [`Strategy: ${strategy.effective}${strategy.readonly ? " · read-only" : ""}`] : []),
+			...screens.map(screen =>
+				[
+					`- \`${screen.id}\` [Worker${screen.role ? ` · ${screen.role}` : ""}] ${screen.state}`,
+					`${screen.turns} turn${screen.turns === 1 ? "" : "s"}`,
+					screen.queued > 0 && `${screen.queued} queued`,
+					screen.model,
+					screen.lastActivity && `last: ${screen.lastActivity}`,
+				]
+					.filter(Boolean)
+					.join(" · "),
+			),
+		];
+		if (screens.length === 0) {
 			lines.push(hiddenKilled ? "No live vibe sessions." : "No vibe sessions. Spawn one with vibe_spawn.");
 		}
 		if (hiddenKilled) {
@@ -249,17 +324,79 @@ export class VibeListTool implements AgentTool<typeof vibeListSchema, VibeToolDe
 			if (older > 0) recent.push(`+${older} more`);
 			lines.push(`Killed (${hiddenKilled.length}, transcripts at history://<id>): ${recent.join(", ")}`);
 		}
-		return textResult(lines.join("\n"), { op: "list", screens, hiddenKilled });
+		return textResult(lines.join("\n"), { op: "list", screens, hiddenKilled, strategy });
 	}
 }
 
-/** Creates the ephemeral tools installed while `/vibe` mode is active. */
+export class VibeReportTool implements AgentTool<typeof vibeReportSchema, VibeToolDetails> {
+	readonly name = "vibe_report";
+	readonly approval = "read" as const;
+	readonly label = "Vibe Report";
+	readonly summary = "Read an archived worker report or record a Builder verdict";
+	readonly description = prompt.render(vibeReportDescription);
+	readonly parameters = vibeReportSchema;
+	readonly strict = true;
+	constructor(readonly session: ToolSession) {}
+
+	async execute(
+		_toolCallId: string,
+		params: typeof vibeReportSchema.infer,
+	): Promise<AgentToolResult<VibeToolDetails>> {
+		const registry = vibeRegistry(this.session);
+		registry.noteDirectorToolCall(this.session);
+		const text = await registry.directorReport(this.session, params);
+		return textResult(text, {
+			op: "report",
+			...wallOf(this.session),
+			report: {
+				action: params.action,
+				id: params.id,
+				...(params.section !== undefined ? { section: params.section } : {}),
+				...(params.evidence !== undefined ? { evidence: params.evidence } : {}),
+			},
+		});
+	}
+}
+
+export class VibeFlowTool implements AgentTool<typeof vibeFlowSchema, VibeToolDetails> {
+	readonly name = "vibe_flow";
+	readonly approval = "exec" as const;
+	readonly label = "Vibe Flow";
+	readonly summary = "Add or inspect dependency-gated flow tasks";
+	readonly description = prompt.render(vibeFlowDescription);
+	readonly parameters = vibeFlowSchema;
+	readonly strict = true;
+	constructor(readonly session: ToolSession) {}
+
+	async execute(_toolCallId: string, params: typeof vibeFlowSchema.infer): Promise<AgentToolResult<VibeToolDetails>> {
+		const registry = vibeRegistry(this.session);
+		registry.noteDirectorToolCall(this.session);
+		const strategy = registry.getStrategyState(this.session);
+		const tasks =
+			params.action === "add"
+				? await registry.addFlowTasks(this.session, params.tasks ?? [])
+				: registry.listFlowTasks(this.session);
+		const lines = tasks.map(
+			task =>
+				`- \`${task.id}\` ${task.state}${task.sessionId ? ` (session \`${task.sessionId}\`)` : ""}${task.dependsOn.length ? ` · depends on ${task.dependsOn.join(", ")}` : ""}${task.failure ? ` · failed: ${task.failure}` : ""}`,
+		);
+		if (lines.length === 0) lines.push("No flow tasks in this Vibe scope.");
+		return textResult(lines.join("\n"), {
+			op: "flow",
+			...wallOf(this.session),
+			strategy,
+			flow: { action: params.action, tasks },
+		});
+	}
+}
+
 export function createVibeTools(session: ToolSession): Tool[] {
 	return [
 		new VibeSpawnTool(session),
 		new VibeSendTool(session),
-		new VibeWaitTool(session),
 		new VibeKillTool(session),
 		new VibeListTool(session),
+		new VibeFlowTool(session),
+		new VibeReportTool(session),
 	];
 }

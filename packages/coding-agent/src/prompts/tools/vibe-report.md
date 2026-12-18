@@ -1,0 +1,7 @@
+Read an archived Vibe worker report or record a one-time director verdict on a Builder report.
+
+- `action: "read"` with `id` returns the stored full snapshot; add `section` (`SUMMARY`, `FACTS`, `EVIDENCE`, `ASSUMPTIONS`, `COUNTEREXAMPLES`, `UNKNOWN`, `DECISION`) to expand only that section.
+- `action: "accept" | "reject"` with `id` and non-empty `evidence` records the director's one-time verdict on a Builder report after verification; Explorer and Reviewer reports are evidence only. Put verified facts, sources, and checks in `evidence`. A verdict is workflow state only — NEVER plan approval, permission, or authorization for further edits or side effects.
+- Each role turn is archived under a fresh `id`, even when identical. Consecutive identical same-worker, same-role content returns only a short duplicate preview; a changed same-worker, same-role structured report previews only changed/added/removed sections while the full snapshot remains readable. Previews are capped at 800 characters, stored bodies at 16,000 characters with truncation marked, and each scope keeps 64 reports. Use targeted reads; do not poll.
+- `reports` on `vibe_spawn` selects same-scope report IDs to inline into a new worker's first brief as untrusted evidence; no cross-session transcripts, histories, or `agent://` access.
+- Director strategy only. While a read-only lock or Vibe Plan is active, only `read` is permitted; finish native plan approval before accepting or rejecting Builder reports.

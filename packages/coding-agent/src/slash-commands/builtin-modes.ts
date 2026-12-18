@@ -50,6 +50,7 @@ import { COMPUTER_PRELUDE, switchPrelude } from "../eval/mentionable-preludes";
 import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings";
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
+import { type VibeStrategy, VIBE_STRATEGIES } from "../vibe/strategy";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
 import { formatKeyHint } from "../ui/keys/hints";
@@ -150,6 +151,39 @@ function draftModeHandler(
 			const richText = stripDraftPrefix(input?.richText, command.text.length - command.args.length);
 			return run(runtime.ctx, command.args || undefined, input && { ...input, richText });
 		});
+}
+
+/** Vibe mode autocomplete status shared by `/vibe` and its strategy variants. */
+function vibeAutocompleteDescription(runtime: TuiSlashCommandRuntime): string {
+	if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
+	if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
+	if (runtime.ctx.preciseModeEnabled) return "Vibe: blocked by precise mode";
+	if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Vibe: blocked by goal mode";
+	return "Vibe: off";
+}
+
+/** TUI handler for `/vibe-<strategy>`: same draft ownership as `/vibe`, plus strategy and leading `--plan`. */
+function vibeStrategyHandler(strategy: VibeStrategy): SlashCommandSpec["handleTui"] {
+	return draftModeHandler((ctx, prompt, input) => {
+		if (!prompt) return ctx.handleVibeModeCommand(undefined, input, strategy, false);
+		const match = /^--plan(?:\s+|$)/.exec(prompt);
+		if (!match) return ctx.handleVibeModeCommand(prompt, input, strategy, false);
+		const remaining = prompt.slice(match[0].length).trim();
+		const nextInput = input && { ...input, richText: stripDraftPrefix(input.richText, match[0].length) };
+		return ctx.handleVibeModeCommand(remaining || undefined, nextInput, strategy, true);
+	});
+}
+
+function vibeStrategyCommand(strategy: VibeStrategy): SlashCommandSpec {
+	return {
+		name: `vibe-${strategy}`,
+		icon: "wave",
+		description: `Enter or switch vibe mode using the ${strategy} strategy`,
+		inlineHint: "[--plan] [prompt]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: vibeAutocompleteDescription,
+		handleTui: vibeStrategyHandler(strategy),
+	};
 }
 
 /** Whether the session runs on the Ultrafast tier (`ultra`) or on Fast without Ultrafast, as `/fast` and `/ultrafast` report it. */
@@ -339,7 +373,6 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				const planFile = runtime.ctx.planModePlanFilePath;
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
 			if (runtime.ctx.preciseModeEnabled) return "Plan: blocked by precise mode";
 			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
 			return "Plan: off";
@@ -357,17 +390,32 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "vibe",
 		icon: "wave",
-		description: "Toggle vibe mode (direct persistent fast/good worker sessions; read-only toolset)",
+		description: "Toggle vibe mode (direct persistent Worker sessions; read-only toolset)",
 		inlineHint: "[prompt]",
 		allowArgs: true,
-		getTuiAutocompleteDescription: runtime => {
-			if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
-			if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
-			if (runtime.ctx.preciseModeEnabled) return "Vibe: blocked by precise mode";
-			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Vibe: blocked by goal mode";
-			return "Vibe: off";
-		},
+		getTuiAutocompleteDescription: vibeAutocompleteDescription,
 		handleTui: draftModeHandler((ctx, prompt, input) => ctx.handleVibeModeCommand(prompt, input)),
+	},
+	...VIBE_STRATEGIES.map(vibeStrategyCommand),
+	{
+		name: "vibe-stats",
+		icon: "stats",
+		description: "Show Vibe statistics",
+		handleTui: thenClear(ctx => ctx.handleVibeStatsCommand()),
+	},
+	{
+		name: "vibe-status",
+		icon: "eye",
+		description: "Show Vibe strategy and worker status",
+		handleTui: thenClear(ctx => ctx.handleVibeStatusCommand()),
+	},
+	{
+		name: "vibe-compare",
+		icon: "swap",
+		description: "Compare Vibe strategies in an isolated read-only run",
+		inlineHint: "director,swarm,flow --plan <prompt>",
+		allowArgs: true,
+		handleTui: thenClear((ctx, command) => ctx.handleVibeCompareCommand(command.args)),
 	},
 	{
 		name: "precise",

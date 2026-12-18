@@ -76,6 +76,8 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 		await parent.prompt("Direct the workers.");
 		const parentTools = requestTools.at(-1)!;
 		expect(parentTools.map(tool => tool.name)).toContain("vibe_spawn");
+		expect(parentTools.map(tool => tool.name)).toContain("vibe_report");
+		expect(parentTools.map(tool => tool.name)).not.toContain("vibe_wait");
 
 		let clone: AgentSession | undefined;
 		const realCreate = sdk.createAgentSession;
@@ -117,9 +119,15 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 		await runJob();
 
 		expect(requestTools[requestsBeforeClone]).toEqual(parentTools);
+		expect(clone?.getToolByName("vibe_wait")).toBeUndefined();
 		const spawn = clone?.getToolByName("vibe_spawn");
 		if (!spawn) throw new Error("The clone did not register vibe_spawn");
-		await expect(spawn.execute("vibe-fixture", { cli: "fast", prompt: "work" })).rejects.toThrow(
+		await expect(spawn.execute("vibe-fixture", { prompt: "work" })).rejects.toThrow(
+			"Vibe tools are unavailable in a /tan clone",
+		);
+		const report = clone?.getToolByName("vibe_report");
+		if (!report) throw new Error("The clone did not register vibe_report");
+		await expect(report.execute("vibe-report-fixture", { action: "read", id: "report-1" })).rejects.toThrow(
 			"Vibe tools are unavailable in a /tan clone",
 		);
 	} finally {

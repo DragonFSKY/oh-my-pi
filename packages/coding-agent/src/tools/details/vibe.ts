@@ -1,5 +1,12 @@
+import type { DirectorRole } from "../../vibe/director-reports";
+import type { VibeStrategyState } from "../../vibe/strategy";
+import type { VibeFlowTask } from "../../vibe/state";
+
 /** Operation represented by a worker-session tool result. */
-export type VibeOp = "spawn" | "send" | "wait" | "kill" | "list";
+export type VibeOp = "spawn" | "send" | "wait" | "kill" | "list" | "flow" | "report";
+
+/** Director action on an archived worker report. */
+export type VibeReportAction = "read" | "accept" | "reject";
 
 /** Details payload shared by every vibe tool for TUI rendering. */
 export interface VibeToolDetails {
@@ -8,7 +15,16 @@ export interface VibeToolDetails {
 	screens: VibeScreenSnapshot[];
 	/** Sessions the director killed, left off `screens`; shown as a count. */
 	hiddenKilled?: string[];
-	spawned?: { id: string; cli: VibeCli; jobId: string };
+	spawned?: {
+		id: string;
+		jobId: string;
+		/** Legacy persisted flavor for old histories; new spawns omit it and present Worker. */
+		cli?: VibeCli;
+		/** Director-only workflow role; absent for legacy workers and non-director strategies. */
+		role?: DirectorRole;
+		/** Same-scope report snapshots selected for this worker's first brief. */
+		reports?: string[];
+	};
 	send?: VibeSendOutcome;
 	wait?: {
 		settled: Array<{ id: string; jobId: string; status: "completed" | "failed" | "cancelled" }>;
@@ -18,6 +34,18 @@ export interface VibeToolDetails {
 		waiting?: boolean;
 	};
 	killed?: VibeKillOutcome;
+	/** Current strategy state for list/flow tool results. */
+	strategy?: VibeStrategyState;
+	flow?: {
+		action: "add" | "list";
+		tasks: VibeFlowTask[];
+	};
+	report?: {
+		action: VibeReportAction;
+		id: string;
+		section?: string;
+		evidence?: string;
+	};
 }
 
 /** Worker session lifecycle as shown to the director. */
@@ -30,7 +58,10 @@ export type VibeSessionState = "starting" | "running" | "idle" | "dead";
  */
 export interface VibeScreenSnapshot {
 	id: string;
+	/** Persisted worker flavor; old histories and sessions carry it, the UI presents every worker as Worker. */
 	cli: VibeCli;
+	/** Director-only workflow role; absent for legacy workers and non-director strategies. */
+	role?: DirectorRole;
 	state: VibeSessionState;
 	/** Terminated by the director (`vibe_kill`) or mode teardown; unset for workers that died on their own. */
 	killed?: boolean;
@@ -44,7 +75,7 @@ export interface VibeScreenSnapshot {
 	currentTool?: string;
 	currentToolArgs?: string;
 	lastIntent?: string;
-	/** Completed tool calls of the in-flight turn, oldest first (tail). */
+	/** Completed tool calls of the in-flight turn, oldest first. */
 	trace: string[];
 	/** Latest streamed worker text lines, oldest first. */
 	outputTail: string[];
@@ -87,5 +118,5 @@ export interface VibeWaitOutcome {
 	timedOut: boolean;
 }
 
-/** The two worker CLI flavors the director drives. */
+/** Persisted worker CLI flavors: legacy `fast` records and the `good` (task) worker new spawns use. */
 export type VibeCli = "fast" | "good";

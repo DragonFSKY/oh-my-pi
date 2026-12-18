@@ -65,7 +65,11 @@ describe("InteractiveMode goal mode integration", () => {
 		tempDir = TempDir.createSync("pi-goal-mode-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		// goal.enabled stays at its default (true) so tests can flip it with cfgGoalEnabled.set.
-		const settings = Settings.isolated({ "compaction.enabled": false, "plan.enabled": true });
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"plan.enabled": true,
+			modelRoles: { vibe: "anthropic/claude-sonnet-4-5" },
+		});
 		const cwd = tempDir.path();
 		const baseToolSession: ToolSession = {
 			cwd,

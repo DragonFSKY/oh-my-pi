@@ -69,7 +69,7 @@ describe("vibe turn settlement around a late steer", () => {
 			return resultFor(options);
 		});
 		const registry = VibeSessionRegistry.global();
-		const spawned = await registry.spawn(parent, { cli: "fast", prompt: "initial work" });
+		const spawned = await registry.spawn(parent, { prompt: "initial work" });
 		AgentRegistry.global().register({
 			id: spawned.id,
 			displayName: spawned.id,

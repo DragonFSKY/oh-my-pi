@@ -144,6 +144,7 @@ describe("mode command attachments", () => {
 	it.each([
 		["/plan", "handlePlanModeCommand"],
 		["/vibe", "handleVibeModeCommand"],
+		["/vibe-swarm", "handleVibeModeCommand"],
 		["/precise", "handlePreciseModeCommand"],
 		["/goal", "handleGoalModeCommand"],
 		["/guided-goal", "handleGuidedGoalCommand"],

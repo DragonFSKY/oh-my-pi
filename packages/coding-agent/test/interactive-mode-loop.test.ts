@@ -1,6 +1,6 @@
 import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import * as loopCondition from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
@@ -11,7 +11,17 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode loop auto-submit", () => {
-	const harness = useModeHarness({}, "all");
+	const harness = useModeHarness(
+		{
+			setup: ({ authStorage }) => {
+				authStorage.keys.setRuntime("anthropic", "test-key");
+			},
+			session: () => ({
+				settings: Settings.isolated({ modelRoles: { vibe: "anthropic/claude-sonnet-4-5" } }),
+			}),
+		},
+		"all",
+	);
 	let mode: InteractiveMode;
 	let session: AgentSession;
 	let pendingInput: Promise<SubmittedUserInput> | undefined;

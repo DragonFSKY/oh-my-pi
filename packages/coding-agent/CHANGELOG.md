@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+### Added
+
+- Start Vibe mode in a strategy with `/vibe-<strategy> [--plan] [prompt]`: `director`, `swarm`, or `flow`.
+- Check Vibe with `/vibe-status` (status snapshot) and `/vibe-stats`, or compare strategies with fresh, strictly read-only runs via `/vibe-compare director,swarm,flow --plan prompt`; compare results may consume model usage per strategy.
+- Use `/plan` inside Vibe mode or `--plan` on a Vibe strategy to plan first and require explicit native approval before code changes; `/vibe-compare` never provides an approval-to-write path.
+- Use Vibe director roles (`explorer`, `builder`, `reviewer`) with fixed-ID archived reports: `vibe_report` reads a full report or one section and records one-time verdicts on builder reports with evidence, while `vibe_spawn reports` selects specific report snapshots for a worker brief.
+
+### Changed
+
+- The `/vibe` Director strategy now runs Explorer → Director verification/design → independent Builder → optional Reviewer → Director acceptance; Builder work in `/plan` flows waits for native approval, and a recorded report verdict never approves a plan.
+- Vibe role reports keep at most 64 reports per scope (stored body up to 16,000 characters with truncation marked) and deliver ~800-character previews by default; identical repeats only short-notice. `/vibe-stats` counts archive reports and explicit builder verdicts, not actual quota savings.
+- Set `modelRoles.vibe` to choose the director (Astra high by default). Vibe workers now use the `task` route instead of `fast`/`good` tiers.
+- Group same-turn `vibe_spawn` calls with `group` for one combined reply; failures and blockers still arrive immediately.
+- Vibe now wakes on results without `vibe_wait` and omits tool traces on success.
+- Vibe role reports use the standalone English headings SUMMARY, FACTS, EVIDENCE, ASSUMPTIONS, COUNTEREXAMPLES, UNKNOWN, and DECISION; legacy workers keep concise reports. Reports distinguish facts (with revision/path:line or URL sources) from assumptions, contradictions, and unknowns, and do not treat peer statements as authoritative.
+
+### Fixed
+
+- OpenAI Codex no longer rejects the `vibe_spawn` tool schema in Vibe mode.
+
 ## [19.7.1] - 2026-12-17
 
 ### Breaking Changes

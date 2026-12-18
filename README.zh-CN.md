@@ -344,12 +344,12 @@ Eval 的 `computer` 辅助方法——`computer.window(...)`、`win.screenshot()
 
 斜杠命令会改变整个会话的运行方式：
 
-- `/vibe` — 进入 [Vibe 模式](docs/vibe-mode.md)：以导演身份驱动持久化的 `fast`/`good` worker 会话，自身仅使用 `read` 工具集。
+- `/vibe` — 进入 [Vibe 模式](docs/vibe-mode.md)：以导演身份驱动持久化的 worker 会话，自身仅使用 `read` 工具集。可用 `/vibe-<strategy> [--plan] [prompt]` 选择策略（`director`、`swarm`、`flow`），用 `/vibe-status` 查看状态、`/vibe-stats` 查看统计，或用 `/vibe-compare` 在全新运行的只读比较中对比策略；在策略上使用 `--plan` 或 `/plan` 在改代码前需要显式的原生批准。
 - `/fresh` — 重置提供商的流状态（过期的提示缓存、卡住的流），不改变本地对话记录。参见 [Session operations](docs/session-operations-export-share-fork-resume.md#fresh)。
 
 ## 六十多个提供商、上千个模型，_只需一次 /model_。
 
-九种角色按用途分配模型。`default` 用于常规对话；`smol` 用于低成本地批量派发子智能体；`slow` 用于深度推理；`plan` 用于计划模式；`commit` 用于生成变更日志；此外还有 `vision`、`task`、`advisor` 和 `tiny`，各司其职。启动时可用 `--smol`、`--slow` 或 `--plan` 覆盖；用 `Ctrl+P` 在当前角色已配置的模型间循环切换。会话中可用 `/model` 斜杠命令切换当前模型。
+十种角色按用途分配模型。`default` 用于常规对话；`smol` 用于低成本地批量派发子智能体；`slow` 用于深度推理；`plan` 用于计划模式；`commit` 用于生成变更日志；`vibe` 用于 Vibe 导演；此外还有 `vision`、`task`、`advisor` 和 `tiny`，各司其职。启动时可用 `--smol`、`--slow` 或 `--plan` 覆盖；用 `Ctrl+P` 在当前角色已配置的模型间循环切换。会话中可用 `/model` 斜杠命令切换当前模型。
 
 下文的认证标签：`oauth` 表示用你在该提供商的账号登录，`plan` 表示通过编程套餐订阅使用，`local` 表示连接本地服务器，密钥可选。
 

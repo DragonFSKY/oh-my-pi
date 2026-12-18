@@ -176,6 +176,9 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 
 /** Register a background subagent and return its handle immediately. */
 export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOptions): Promise<EvalAgentHandleResult> {
+	if (options.session.vibeWorkerGuard) {
+		throw new ToolError("Nested ordinary subagents are unavailable to Vibe strategy workers.");
+	}
 	const parsed = parseAgentArgs(args, options.session.settings);
 	assertEvalSpawnBudget(options.session);
 	if (parsed.tools?.length && options.session.getPlanModeState?.()?.enabled === true) {

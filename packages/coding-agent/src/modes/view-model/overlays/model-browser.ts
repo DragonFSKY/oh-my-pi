@@ -27,6 +27,7 @@ export type ModelRole =
 	| "default"
 	| "smol"
 	| "slow"
+	| "vibe"
 	| "vision"
 	| "plan"
 	| "commit"
@@ -45,6 +46,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"default",
 	"smol",
 	"slow",
+	"vibe",
 	"vision",
 	"plan",
 	"commit",

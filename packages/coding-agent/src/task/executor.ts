@@ -151,6 +151,12 @@ import { attributeSubagentError } from "./error-attribution";
 import { generateTaskLabel } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
+import { VibeWorkerToolGuard } from "../vibe/worker-guard";
+import {
+	resolveVibeWorkerAccess,
+	VibeWorkerReprovisionRequiredError,
+	type VibeWorkerAccess,
+} from "../vibe/worker-policy";
 import { formatTaskResultSummary } from "./result-summary";
 import { subprocessToolRegistry } from "./subprocess-tool-registry";
 import { recordStepsSent, type StepProgress, type StepReportRoute, sendStepReport } from "./steps";
@@ -221,6 +227,9 @@ import {
 export type { YieldItem } from "./task-details";
 
 const TASK_ABORT_CLEANUP_GRACE_MS = 10_000;
+
+/** Applied Vibe worker guard by live session; warm revives register their rebuilt session here. */
+const appliedVibeWorkerGuards = new WeakMap<AgentSession, VibeWorkerToolGuard>();
 
 /**
  * Soft per-agent request budgets (assistant requests per run). Crossing the
@@ -608,6 +617,8 @@ export interface ExecutorOptions {
 	enableMCP?: boolean;
 	/** Kernel-defined tools explicitly exposed by the parent eval session. */
 	customTools?: CustomTool[];
+	/** Vibe strategy worker access profile; absent for ordinary task/eval subagents. */
+	vibeWorker?: VibeWorkerAccess;
 	/** Workpool items accepted by the child yield tool during this turn. */
 	workPoolYieldItems?: WorkPoolYieldItem[];
 	/**
@@ -4664,6 +4675,8 @@ export interface FollowUpTurnOptions {
 	eventBus?: EventBus;
 	subagentEventBus?: EventBus;
 	parentToolCallId?: string;
+	/** Vibe strategy worker access profile; absent for ordinary subagents/wakes. */
+	vibeWorker?: VibeWorkerAccess;
 	/**
 	 * When set, a turn that yields or completes a successful, non-empty message
 	 * result when requested by the parent (re)writes `<artifactsDir>/<id>.md` so
@@ -4805,6 +4818,53 @@ async function driveFollowUpTurn(
 		}
 		session = live;
 		await acquireOwnership();
+	}
+	if (options.vibeWorker) {
+		const guard = appliedVibeWorkerGuards.get(session);
+		if (!guard) {
+			throw new VibeWorkerReprovisionRequiredError(id, "unknown", options.vibeWorker.strategy);
+		}
+		const desired = resolveVibeWorkerAccess(options.vibeWorker, agent, usesYield(options.outputSchema));
+		if (desired.strategy !== guard.strategy) {
+			throw new VibeWorkerReprovisionRequiredError(id, guard.strategy, desired.strategy);
+		}
+		const sameProfile = desired.accessKey === guard.accessKey;
+		if (!sameProfile) {
+			// A changed profile may only narrow in place to a strict subset of the
+			// worker's already registered, guard-allowed tools. Widening, swapping, or
+			// another policy change without a narrower toolset still needs a handoff.
+			const isStrictSubset =
+				desired.allowedTools.length < guard.allowedTools.size &&
+				desired.allowedTools.every(name => guard.allowedTools.has(name));
+			if (!isStrictSubset) {
+				throw new VibeWorkerReprovisionRequiredError(id, guard.strategy, desired.strategy);
+			}
+		}
+		// Settings may omit optional builtins from the live registry (e.g. a
+		// `*.enabled` gate), so an unchanged profile tolerates only those builtins
+		// being absent. Intersect with both the registry and the applied guard so a
+		// follow-up never activates a tool this worker was not already permitted and
+		// able to use, then narrow the guard so a later settings change cannot
+		// activate a builtin that was unavailable here. Dynamic custom tools and
+		// `yield` stay exact-profile requirements and still fail closed when missing.
+		const builtins = new Set(desired.builtins);
+		const allowedTools: string[] = [];
+		for (const name of desired.allowedTools) {
+			const registered = session.getToolByName(name) !== undefined;
+			if (sameProfile && builtins.has(name)) {
+				if (registered && guard.allowedTools.has(name)) allowedTools.push(name);
+				continue;
+			}
+			if (!registered || !guard.allowedTools.has(name)) {
+				throw new VibeWorkerReprovisionRequiredError(id, guard.strategy, desired.strategy);
+			}
+			allowedTools.push(name);
+		}
+		const enabled = new Set(session.getEnabledToolNames());
+		if (enabled.size !== allowedTools.length || allowedTools.some(name => !enabled.has(name))) {
+			await session.setActiveToolsByName(allowedTools);
+		}
+		guard.shrink(allowedTools, desired.accessKey, desired.strategy);
 	}
 	// A kept-alive session reuses its YieldTool across turns; clear the prior
 	// run's incremental-section flag and retry counters so this turn's guards
@@ -5358,6 +5418,9 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				throw error;
 			}
 			mcpFollower?.bind(revived);
+			if (capture.spec.options.vibeWorkerGuard) {
+				appliedVibeWorkerGuards.set(revived, capture.spec.options.vibeWorkerGuard);
+			}
 			trackSubagentSettings(revived, capture);
 			trackSubagentPendingCandidate(revived, capture);
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
@@ -5480,6 +5543,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	} = options;
 	const cleanupGraceMs = options.cleanupGraceMs ?? TASK_ABORT_CLEANUP_GRACE_MS;
 	const structured = usesYield(outputSchema);
+	const vibeWorkerAccess = options.vibeWorker
+		? resolveVibeWorkerAccess(options.vibeWorker, agent, structured)
+		: undefined;
 	const startTime = Date.now();
 	// Set by the session's onFirstChatDispatch hook the first time the agent
 	// loop dispatches a chat request to the provider — the launch-complete boundary.
@@ -5561,13 +5627,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	const { softRequestBudget, softRequestBudgetNotice } = softRequestBudgetFor(agent.name, settings);
 	const parentDepth = options.taskDepth ?? 0;
 	const childDepth = parentDepth + 1;
-	const restrictToolNames = options.restrictToolNames === true;
+	const restrictToolNames = options.restrictToolNames === true || vibeWorkerAccess !== undefined;
 	const atMaxDepth = maxRecursionDepth >= 0 && childDepth >= maxRecursionDepth;
 
 	// Add tools if specified. Unstructured runs never get `yield`, even when
-	// the frontmatter lists it.
+	// the frontmatter lists it. Vibe strategy workers use their resolved exact profile.
 	let toolNames: string[] | undefined;
-	if (agent.tools) {
+	if (vibeWorkerAccess) {
+		toolNames = [...vibeWorkerAccess.allowedTools];
+	} else if (agent.tools) {
 		toolNames = structured ? agent.tools : agent.tools.filter(name => name !== "yield");
 		// Auto-include task tool if spawns defined but task not in tools
 		if (agent.spawns !== undefined && !toolNames.includes("task") && !atMaxDepth) {
@@ -5591,29 +5659,41 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	// Restricted sessions own their explicit list and are never widened.
 	if (
 		toolNames &&
-		!options.restrictToolNames &&
+		!restrictToolNames &&
 		!toolNames.includes("wait") &&
 		(toolNames.includes("task") || toolNames.includes("bash"))
 	) {
 		toolNames = [...toolNames, "wait"];
 	}
 	// Inbound steering works without messaging; outbound peer coordination requires write.
+	// Vibe strategy workers never get raw IRC; scoped Vibe tools are their peer channel.
 	const ircEnabled =
+		!vibeWorkerAccess &&
 		options.enableIrc !== false &&
 		isIrcEnabled(subagentSettings, childDepth) &&
 		(toolNames === undefined || toolNames.includes("write"));
 
 	const modelPatterns = normalizeModelPatterns(modelOverride ?? agent.model);
 	const sessionFile = subtaskSessionFile ?? null;
-	const spawnsEnv = atMaxDepth
+	const spawnsEnv = vibeWorkerAccess
 		? ""
-		: agent.spawns === undefined
+		: atMaxDepth
 			? ""
-			: agent.spawns === "*"
-				? "*"
-				: agent.spawns.join(",");
+			: agent.spawns === undefined
+				? ""
+				: agent.spawns === "*"
+					? "*"
+					: agent.spawns.join(",");
 
-	const lspEnabled = enableLsp ?? true;
+	const lspEnabled = vibeWorkerAccess?.planReadonly ? false : (enableLsp ?? true);
+	const vibeWorkerGuard = vibeWorkerAccess
+		? new VibeWorkerToolGuard({
+				allowedTools: vibeWorkerAccess.allowedTools,
+				selfId: id,
+				strategy: vibeWorkerAccess.strategy,
+				accessKey: vibeWorkerAccess.accessKey,
+			})
+		: undefined;
 	const skipPythonPreflight = Array.isArray(toolNames) && !toolNames.includes("eval");
 
 	const completionProbe = isCompletionProbeEnabled(settings, parentDepth);
@@ -5962,7 +6042,8 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const perCallModelGrants = options.perCallModelGrants;
 			let prewalk: Prewalk | undefined;
 			const judgmentUsage: JudgmentUsage[] = [];
-			const canPrewalk = !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
+			const canPrewalk =
+				!vibeWorkerAccess && !perCallModelGrants && (toolNames === undefined || canArmPrewalkHandoff(toolNames));
 			const unconditionalPattern = !canPrewalk
 				? undefined
 				: resolveAgentPrewalkPattern({
@@ -6095,7 +6176,9 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					outputSchema,
 					outputSchemaMode: options.outputSchemaMode,
 					restrictToolNames,
-					allowRestrictedExtensionTools: options.allowRestrictedExtensionTools,
+					allowRestrictedExtensionTools: vibeWorkerAccess ? false : options.allowRestrictedExtensionTools,
+					allowRestrictedCustomTools: vibeWorkerAccess ? true : undefined,
+					vibeWorkerGuard,
 					requireYieldTool: structured,
 					contextFiles: options.contextFiles,
 					noContextFiles: options.noContextFiles,
@@ -6107,7 +6190,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					rules: options.rules,
 					extensionRoots: options.extensionRoots,
 					preloadedExtensionPaths: restrictToolNames ? [] : options.preloadedExtensionPaths,
-					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
+					preloadedPreparedExtensions: vibeWorkerAccess ? undefined : options.preloadedPreparedExtensions,
 					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,
 					hasUI: false,
 					prewalk,
@@ -6129,13 +6212,13 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					agentDisplayName: agent.name,
 					agentName: agent.name,
 					enableLsp: lspEnabled,
-					enableIrc: options.enableIrc,
+					enableIrc: vibeWorkerAccess ? false : options.enableIrc,
 					skipPythonPreflight,
 					enableMCP,
 					mcpManager,
 					mcpServers,
 					// MCP proxies are minted per build as `mcpTools` in buildSubagentSessionOptions.
-					customTools: options.customTools,
+					customTools: vibeWorkerAccess ? vibeWorkerAccess.tools : options.customTools,
 					localProtocolOptions: options.localProtocolOptions,
 					telemetry: subagentTelemetry,
 				},
@@ -6241,6 +6324,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			sessionCreatedAt = performance.now();
 
 			monitor.setActiveSession(session);
+			if (vibeWorkerGuard) appliedVibeWorkerGuards.set(session, vibeWorkerGuard);
 			// Neither the agent's patterns nor the parent's model resolved (the session
 			// says why): name the agent and the setting to fix instead of letting the
 			// first prompt fail with the generic `/login` error.
@@ -6350,7 +6434,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				// Deferred model resolution installs this role inside createAgentSession,
 				// so read it back from the settings both install paths write.
 				retryFallback: getRetryFallbackRole(subagentSettings, subagentRetryFallbackRole(id)),
-				readOnly: isReadOnlyAgent(agent),
+				readOnly: isReadOnlyAgent(vibeWorkerAccess ? { ...agent, tools: [...vibeWorkerAccess.builtins] } : agent),
 				spawns: spawnsEnv,
 				readSummarize: agent.readSummarize,
 				memory: agent.memory,

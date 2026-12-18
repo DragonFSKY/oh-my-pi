@@ -24,14 +24,25 @@ import {
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
-import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
+import { isRecord, logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	type AsyncJob,
+	type AsyncJobManagerApi,
+	type AsyncJobRunResult,
+	STRICT_DELIVERY_GROUP_PREFIX,
+} from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
+import type { CustomTool } from "../extensibility/custom-tools/types";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
+import type { PlanModeState } from "../plan-mode/state";
+import vibeDirectorBriefTemplate from "../prompts/tools/vibe-director-brief.md" with { type: "text" };
+import vibeFlowTaskTemplate from "../prompts/tools/vibe-flow-task.md" with { type: "text" };
+import vibeSwarmMessageTemplate from "../prompts/tools/vibe-swarm-message.md" with { type: "text" };
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
+import vibeWorkerPrompt from "../prompts/system/vibe-worker.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -44,10 +55,18 @@ import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
 import { type AgentProgress, oneLineLabel, type SingleResult } from "../task/task-details";
 import type { ToolSession } from "../tools";
-import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
 import { calculateTokensPerSecond } from "../utils/token-rate";
 
+import {
+	DIRECTOR_REPORT_MAX_COUNT,
+	DIRECTOR_REPORT_MAX_OUTPUT_CHARS,
+	DirectorReports,
+	parseReportSections,
+	type DirectorReport,
+	type DirectorReportStats,
+	type DirectorRole,
+} from "./director-reports";
 import {
 	parseLifecycleEvent,
 	VIBE_LIFECYCLE_CUSTOM_TYPE,
@@ -60,6 +79,26 @@ import {
 import { type VibeCli } from "../tools/details/vibe";
 
 import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides } from "../task/settings";
+import { type VibeFlowTask, type VibeFlowTaskInput, type VibePublicMessage } from "./state";
+import {
+	DEFAULT_VIBE_STRATEGY,
+	isVibeStrategy,
+	VIBE_STRATEGIES,
+	VIBE_SWARM_WAKE_BUDGET,
+	type VibeStrategy,
+	type VibeStrategyObservables,
+	type VibeStrategySource,
+	type VibeStrategyState,
+	type VibeStrategyUsageObservables,
+} from "./strategy";
+import {
+	VIBE_PLAN_READONLY_TOOLS,
+	VibeWorkerReprovisionRequiredError,
+	type VibeWorkerAccess,
+	type VibeWorkerCapability,
+} from "./worker-policy";
+import { createVibeWorkerTools } from "./worker-tools";
+import { registerVibeStrategyLookup, renderVibeStrategyInstructions } from "./strategy-prompt";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -89,6 +128,84 @@ const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const RESPONSE_PREVIEW_MAX = 6000;
 /** Grace period for Vibe cancellation/release cleanup before teardown detaches (ms). */
 const VIBE_TEARDOWN_GRACE_MS = 5_000;
+/** Bounded turn count before an idle Explorer rotates into a fresh session. */
+export const VIBE_EXPLORER_MAX_TURNS = 6;
+/** Context-window usage percentage that rotates an idle Explorer into a fresh session. */
+export const VIBE_EXPLORER_CONTEXT_PRESSURE_PERCENT = 80;
+/** Maximum number of same-scope report snapshots selectable for one worker brief. */
+export const VIBE_DIRECTOR_BRIEF_MAX_REPORTS = 8;
+/** Maximum total characters of selected report snapshots injected into one worker brief (two full reports). */
+export const VIBE_DIRECTOR_BRIEF_MAX_REPORT_CHARS = DIRECTOR_REPORT_MAX_OUTPUT_CHARS * 2;
+/** Maximum characters of recent investigation facts carried into an Explorer rotation handoff. */
+export const VIBE_EXPLORER_HANDOFF_FACTS_MAX = 1_000;
+
+const EXPLORER_HANDOFF_SECTIONS = ["SUMMARY", "FACTS", "UNKNOWN", "COUNTEREXAMPLES", "DECISION"] as const;
+
+/** Extract bounded report bodies (never previews or vibe_report hints) for an Explorer handoff. */
+function explorerHandoffFacts(output: string): string {
+	const raw = output.trim();
+	if (!raw) return "";
+	const parsed = parseReportSections(raw);
+	const parts = EXPLORER_HANDOFF_SECTIONS.flatMap(section => {
+		const body = parsed.sections.get(section);
+		return body ? [{ section, body }] : [];
+	});
+	let text = raw;
+	if (parts.length > 0) {
+		const budget = Math.max(80, Math.floor((VIBE_EXPLORER_HANDOFF_FACTS_MAX - parts.length * 14) / parts.length));
+		text = parts
+			.map(({ section, body }) => `${section}: ${body.length > budget ? `${body.slice(0, budget - 1)}…` : body}`)
+			.join("\n");
+	}
+	return text.length > VIBE_EXPLORER_HANDOFF_FACTS_MAX
+		? `${text.slice(0, VIBE_EXPLORER_HANDOFF_FACTS_MAX - 1)}…`
+		: text;
+}
+/** Maximum external evidence characters accepted for a director verdict. */
+const DIRECTOR_VERDICT_EVIDENCE_MAX = 4_000;
+const DIRECTOR_ROLES: readonly DirectorRole[] = ["explorer", "builder", "reviewer"];
+const VIBE_SPAWN_ARG_KEYS: Readonly<Record<string, true>> = {
+	name: true,
+	prompt: true,
+	group: true,
+	role: true,
+	reports: true,
+};
+
+function isDirectorRole(value: unknown): value is DirectorRole {
+	return typeof value === "string" && (DIRECTOR_ROLES as readonly string[]).includes(value);
+}
+
+/** Validated public vibe_spawn arguments (director-only role/reports; legacy fields unchanged). */
+export interface VibeSpawnArgs {
+	name?: string;
+	prompt: string;
+	group?: string;
+	role?: DirectorRole;
+	reports?: string[];
+}
+
+interface VibeBriefReport {
+	id: string;
+	workerId: string;
+	turn: number;
+	role: DirectorRole;
+	content: string;
+}
+
+interface VibeBriefHandoff {
+	fromWorkerId: string;
+	reason: string;
+	facts: string;
+}
+
+interface VibeReportMeta {
+	id: string;
+	workerId: string;
+	turn: number;
+	role: DirectorRole;
+	verdict?: "accept" | "reject";
+}
 
 export interface VibeOwnerScope {
 	ownerId: string;
@@ -111,6 +228,7 @@ export interface VibeParentSession {
 	settings: ToolSession["settings"];
 	getActiveModelString?: () => string | undefined;
 	getModelString?: () => string | undefined;
+	getPlanModeState?: () => PlanModeState | undefined;
 }
 
 interface VibeRestoreCandidate {
@@ -140,9 +258,19 @@ interface VibeTurn {
 	settling?: boolean;
 }
 
+interface VibeGroup {
+	key: string;
+	scopeBase: string;
+	ownerId: string;
+	manager: AsyncJobManagerApi;
+	deliveryGroup: string;
+}
+
 interface VibeRecord {
 	id: string;
 	cli: VibeCli;
+	/** Director-only worker role; undefined for legacy workers and non-director strategies. */
+	role?: DirectorRole;
 	ownerId: string;
 	parentSessionId: string;
 	parentSessionFile: string | null;
@@ -178,6 +306,72 @@ interface VibeRecord {
 	suspended: boolean;
 	/** True only after a terminal lifecycle event has durably flushed. */
 	terminalPersisted: boolean;
+	/** Set during quiesceScope so cancelled turns settle idle without tombstones. */
+	quiescing?: boolean;
+	/** Flow task this worker owns, if spawned by the flow strategy. */
+	flowTaskId?: string;
+	/** Parent tool session retained for internal runtime-initiated sends/delegates. */
+	session?: ToolSession;
+	/** Async job manager this record's turns use. */
+	manager?: AsyncJobManagerApi;
+	/** Every turn job id created for this record (quiesce/review/observability). */
+	turnJobIds: string[];
+	/** Resolved worker access profile passed to the executor on spawn/follow-up. */
+	vibeWorker?: VibeWorkerAccess;
+}
+
+interface VibeScopeState {
+	strategy: VibeStrategyState;
+	readonly: boolean;
+	readonlyReason?: string;
+	messages: VibePublicMessage[];
+	flow: VibeFlowTask[];
+	/** Per-scope bounded director report archive; independent for every owner/parent scope. */
+	reports: DirectorReports;
+	/** Bounded metadata index for the scope archive (report roles and verdict state). */
+	reportIndex: Map<string, VibeReportMeta>;
+	workerSpawned: number;
+	workerTurns: number;
+	workerToolCalls: number;
+	directorToolCalls: number;
+	workerFailures: number;
+	limitHits: number;
+	workerBudget?: number;
+	directorWakeups: number;
+	workerWakeups: number;
+	wakeBudgetUsed: number;
+	usage: VibeStrategyUsageObservables;
+}
+
+interface VibeSpawnExtra {
+	flowTaskId?: string;
+	/** Internal role for rotation/handoff spawns (public spawn validates role separately). */
+	role?: DirectorRole;
+	/** Validated same-scope report snapshots for the initial brief. */
+	selectedReports?: VibeBriefReport[];
+	/** Internal Explorer rotation handoff notes. */
+	handoff?: VibeBriefHandoff;
+}
+
+function emptyUsageObservables(): VibeStrategyUsageObservables {
+	return {
+		modelCalls: null,
+		inputTokens: null,
+		outputTokens: null,
+		cacheReadTokens: null,
+		cacheWriteTokens: null,
+		costUsd: null,
+	};
+}
+
+function isVibeOwnerScopeInput(value: unknown): value is VibeOwnerScope {
+	if (typeof value !== "object" || value === null) return false;
+	const record = value as Record<string, unknown>;
+	return (
+		typeof record.ownerId === "string" &&
+		typeof record.parentSessionId === "string" &&
+		(record.parentSessionFile === null || typeof record.parentSessionFile === "string")
+	);
 }
 
 type VibeTeardownStatus = "pending" | "settled" | "failed";
@@ -238,6 +432,30 @@ function matchesScope(record: VibeRecord, scope: VibeOwnerScope): boolean {
 		record.parentSessionFile === scope.parentSessionFile
 	);
 }
+
+/** True only when the first non-empty line is exactly BLOCKED or NEEDS_DECISION (never a prose prefix). */
+function hasExplicitVibeEscalation(output: string): boolean {
+	for (const line of output.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (!trimmed) continue;
+		return trimmed === "BLOCKED" || trimmed === "NEEDS_DECISION";
+	}
+	return false;
+}
+
+interface VibeContextUsage {
+	tokens: number;
+	contextWindow: number;
+	percent?: number;
+}
+
+interface VibeContextUsageSession {
+	getContextUsage(): VibeContextUsage | undefined;
+}
+
+function hasVibeContextUsage(session: AgentSessionHandle): session is AgentSessionHandle & VibeContextUsageSession {
+	return typeof Reflect.get(session, "getContextUsage") === "function";
+}
 /** Merge the monitor's rolling `recentTools` window (newest first) into the per-turn trace (oldest first). */
 function mergeTrace(turn: VibeTurn, progress: AgentProgress): void {
 	turn.toolCount = progress.toolCount;
@@ -271,6 +489,20 @@ export class VibeSessionRegistry {
 
 	/** Reset the global registry. Test-only. */
 	static resetGlobalForTests(): void {
+		const global = VibeSessionRegistry.#global;
+		if (global) {
+			for (const unsubscribe of global.#groupWatchers.values()) {
+				try {
+					unsubscribe();
+				} catch (error) {
+					logger.warn("vibe: failed to release group turn watcher", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+			global.#groupWatchers.clear();
+			global.#scopeStates.clear();
+		}
 		VibeSessionRegistry.#global = undefined;
 	}
 
@@ -283,6 +515,7 @@ export class VibeSessionRegistry {
 	registerRecordForTests(record: {
 		id: string;
 		cli?: VibeCli;
+		role?: DirectorRole;
 		ownerId: string;
 		state?: VibeSessionState;
 		killed?: boolean;
@@ -297,6 +530,7 @@ export class VibeSessionRegistry {
 		this.#records.set(scopeKey(scope, record.id), {
 			id: record.id,
 			cli: record.cli ?? "fast",
+			...(record.role ? { role: record.role } : {}),
 			ownerId: record.ownerId,
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile: scope.parentSessionFile,
@@ -312,10 +546,17 @@ export class VibeSessionRegistry {
 			killed: record.killed ?? false,
 			suspended: false,
 			terminalPersisted: false,
+			session: undefined,
+			manager: undefined,
+			turnJobIds: [],
+			vibeWorker: undefined,
 		});
 	}
 
 	readonly #records = new Map<string, VibeRecord>();
+	readonly #scopeStates = new Map<string, VibeScopeState>();
+	readonly #groups = new Map<string, VibeGroup>();
+	readonly #groupWatchers = new Map<string, () => void>();
 	readonly #blockingWaits = new WeakMap<AgentSessionHandle, Map<string, () => boolean>>();
 	readonly #terminationTails = new Map<string, Promise<void>>();
 	readonly #terminatedScopes = new Set<string>();
@@ -363,7 +604,7 @@ export class VibeSessionRegistry {
 		const agentName = VIBE_CLI_AGENT[cli];
 		const agent = getBundledAgent(agentName);
 		if (!agent) {
-			throw new ToolError(`Bundled agent "${agentName}" for vibe cli "${cli}" is unavailable.`);
+			throw new ToolError(`Bundled agent "${agentName}" for vibe workers is unavailable.`);
 		}
 		const agentModelOverrides = cfgTaskAgentModelOverrides.get(session.settings);
 		// Same contract as the task spawn path: the expansion discards the role
@@ -377,6 +618,671 @@ export class VibeSessionRegistry {
 			fallbackModelPattern: session.getModelString?.(),
 		});
 		return { agent, modelOverride: patterns, modelRole: role };
+	}
+
+	#resetTransientScopeState(scope: VibeOwnerScope): void {
+		const state = this.#scopeStates.get(this.#scopeBase(scope));
+		if (!state) return;
+		state.messages = [];
+		state.flow = [];
+		state.workerSpawned = 0;
+		state.workerTurns = 0;
+		state.workerToolCalls = 0;
+		state.directorToolCalls = 0;
+		state.workerFailures = 0;
+		state.limitHits = 0;
+		state.workerBudget = undefined;
+		state.directorWakeups = 0;
+		state.workerWakeups = 0;
+		state.wakeBudgetUsed = 0;
+		state.usage = emptyUsageObservables();
+		state.readonly = false;
+		state.readonlyReason = undefined;
+		state.strategy = { ...state.strategy, readonly: false, updatedAt: Date.now() };
+	}
+
+	#scopeBase(scope: VibeOwnerScope): string {
+		return scopeKey(scope, "");
+	}
+
+	#resolveScope(input: VibeOwnerScope | VibeParentSession): VibeOwnerScope {
+		if (isVibeOwnerScopeInput(input)) return input;
+		return this.ownerScope(input);
+	}
+
+	#newScopeState(): VibeScopeState {
+		const now = Date.now();
+		return {
+			strategy: {
+				requested: DEFAULT_VIBE_STRATEGY,
+				effective: DEFAULT_VIBE_STRATEGY,
+				source: "default",
+				updatedAt: now,
+				readonly: false,
+			},
+			readonly: false,
+			messages: [],
+			flow: [],
+			reports: new DirectorReports(),
+			reportIndex: new Map(),
+			workerSpawned: 0,
+			workerTurns: 0,
+			workerToolCalls: 0,
+			directorToolCalls: 0,
+			workerFailures: 0,
+			limitHits: 0,
+			workerBudget: undefined,
+			directorWakeups: 0,
+			workerWakeups: 0,
+			wakeBudgetUsed: 0,
+			usage: emptyUsageObservables(),
+		};
+	}
+
+	#scopeState(input: VibeOwnerScope | VibeParentSession): VibeScopeState {
+		const scope = this.#resolveScope(input);
+		const key = this.#scopeBase(scope);
+		let state = this.#scopeStates.get(key);
+		if (!state) {
+			state = this.#newScopeState();
+			this.#scopeStates.set(key, state);
+		}
+		return state;
+	}
+
+	#strategySnapshot(state: VibeScopeState): VibeStrategyState {
+		return { ...state.strategy, readonly: state.readonly };
+	}
+
+	/** Current strategy state for a Vibe scope (defaults to director; never global). */
+	getStrategyState(input: VibeOwnerScope | VibeParentSession): VibeStrategyState {
+		return this.#strategySnapshot(this.#scopeState(input));
+	}
+
+	/** Rendered director strategy instructions for this scope (all surfaces). */
+	directorStrategyContext(input: VibeOwnerScope | VibeParentSession): string {
+		return renderVibeStrategyInstructions(this.getStrategyState(input));
+	}
+
+	lookupStrategyState(input: VibeOwnerScope): VibeStrategyState | undefined {
+		const state = this.#scopeStates.get(this.#scopeBase(input));
+		return state ? this.#strategySnapshot(state) : undefined;
+	}
+
+	/** Per-scope read-only lock enforced on worker profiles and strategy mutations. */
+	setReadOnlyLock(input: VibeOwnerScope | VibeParentSession, locked: boolean, options?: { reason?: string }): void {
+		const state = this.#scopeState(input);
+		state.readonly = locked;
+		state.readonlyReason = locked ? options?.reason : undefined;
+		state.strategy = {
+			...state.strategy,
+			readonly: locked,
+			updatedAt: Date.now(),
+		};
+	}
+
+	isReadOnlyLocked(input: VibeOwnerScope | VibeParentSession): boolean {
+		return this.#scopeState(input).readonly;
+	}
+
+	/** Per-scope cap on workers spawned/delegated for a scope (compare safety). */
+	setScopeWorkerBudget(input: VibeOwnerScope | VibeParentSession, maxWorkers: number | undefined): void {
+		const state = this.#scopeState(input);
+		if (maxWorkers === undefined) {
+			state.workerBudget = undefined;
+			return;
+		}
+		if (!Number.isInteger(maxWorkers) || maxWorkers < 0) {
+			throw new ToolError("Worker budget must be a non-negative integer or undefined.");
+		}
+		state.workerBudget = maxWorkers;
+	}
+
+	getScopeWorkerBudget(input: VibeOwnerScope | VibeParentSession): number | undefined {
+		return this.#scopeState(input).workerBudget;
+	}
+
+	/** Alias kept for hosts that model the lock as a scope readonly flag. */
+	getScopeReadonly(input: VibeOwnerScope | VibeParentSession): boolean {
+		return this.isReadOnlyLocked(input);
+	}
+
+	setScopeReadonly(input: VibeOwnerScope | VibeParentSession, readonly: boolean, reason?: string): void {
+		this.setReadOnlyLock(input, readonly, reason ? { reason } : undefined);
+	}
+
+	/** Scope-local observable counters for status/compare/stats. */
+	getStrategyObservables(input: VibeOwnerScope | VibeParentSession): VibeStrategyObservables {
+		const state = this.#scopeState(input);
+		const flow = { pending: 0, running: 0, done: 0, failed: 0, blocked: 0 };
+		for (const task of state.flow) flow[task.state]++;
+		const usage: VibeStrategyUsageObservables = { ...state.usage };
+		return {
+			workersSpawned: state.workerSpawned,
+			workerTurns: state.workerTurns,
+			workerToolCalls: state.workerToolCalls,
+			directorToolCalls: state.directorToolCalls,
+			workerFailures: state.workerFailures,
+			limitHits: state.limitHits,
+			wakeups: state.directorWakeups + state.workerWakeups,
+			directorWakeups: state.directorWakeups,
+			workerWakeups: state.workerWakeups,
+			wakeBudgetUsed: state.wakeBudgetUsed,
+			wakeBudgetLimit: VIBE_SWARM_WAKE_BUDGET,
+			publicMessages: state.messages.length,
+			flow,
+			usage,
+		};
+	}
+
+	/** Record a director-side Vibe tool call for observability. */
+	noteDirectorToolCall(input: VibeOwnerScope | VibeParentSession): void {
+		this.#scopeState(input).directorToolCalls += 1;
+	}
+
+	/** Bounded director report archive statistics for one parent scope. */
+	getDirectorReportStats(session: VibeParentSession): DirectorReportStats {
+		const scope = this.ownerScope(session);
+		return this.#scopeState(scope).reports.stats();
+	}
+
+	/**
+	 * Read or adjudicate an archived director report. Director strategy only;
+	 * `read` stays available in plan/read-only scopes, while accept/reject reject
+	 * plan/read-only locks, require a Builder report and external evidence, and
+	 * persist one validated owner/parent verdict entry.
+	 */
+	async directorReport(
+		session: ToolSession,
+		args: { action: "read" | "accept" | "reject"; id: string; section?: string; evidence?: string },
+	): Promise<string> {
+		if (!isRecord(args)) throw new ToolError("Director report arguments must be an object.");
+		const action = args.action;
+		if (action !== "read" && action !== "accept" && action !== "reject") {
+			throw new ToolError(`Unknown director report action "${String(action)}". Valid: read, accept, reject.`);
+		}
+		const id = this.#requireText(args.id, "Report id", 64);
+		const scope = this.ownerScope(session);
+		const state = this.#scopeState(scope);
+		if (state.strategy.requested !== "director") {
+			throw new ToolError("Director reports are available only in the director strategy.");
+		}
+		if (action === "read") {
+			if (args.section !== undefined && typeof args.section !== "string") {
+				throw new ToolError("Director report section must be a string.");
+			}
+			const section = args.section?.trim() || undefined;
+			try {
+				return state.reports.read(id, section);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				throw new ToolError(
+					`Cannot read director report "${id}" (unknown, expired, cross-scope, or invalid section): ${reason}`,
+				);
+			}
+		}
+		// Serialize check → journal → verdict under the scope lock so concurrent
+		// accept/reject calls cannot persist opposing journal entries while awaiting.
+		return this.#withTerminationLock(scope, async () => {
+			if (session.getPlanModeState?.()?.enabled === true) {
+				throw new ToolError(
+					"Director report acceptance and rejection are unavailable in plan mode; use native plan approval.",
+				);
+			}
+			if (state.readonly) {
+				throw new ToolError(
+					"Director report acceptance and rejection are unavailable while this scope is read-only locked.",
+				);
+			}
+			const meta = state.reportIndex.get(id);
+			if (!meta) {
+				throw new ToolError(`Unknown, expired, or cross-scope director report "${id}".`);
+			}
+			if (meta.role !== "builder") {
+				throw new ToolError(`Only Builder reports can be accepted or rejected; report "${id}" is ${meta.role}.`);
+			}
+			if (meta.verdict !== undefined) {
+				throw new ToolError(`Director report "${id}" already has a one-time ${meta.verdict} verdict.`);
+			}
+			const evidence = this.#requireText(args.evidence, "Verdict evidence", DIRECTOR_VERDICT_EVIDENCE_MAX);
+			try {
+				state.reports.read(id);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				throw new ToolError(`Unknown, expired, or cross-scope director report "${id}": ${reason}`);
+			}
+			const persisted = await this.#appendLifecycleEvent(
+				session,
+				{
+					version: VIBE_LIFECYCLE_VERSION,
+					id: meta.workerId,
+					ownerId: scope.ownerId,
+					parentSessionId: scope.parentSessionId,
+					action: "report-verdict",
+					reportId: id,
+					decision: action,
+					evidence,
+					at: Date.now(),
+				},
+				scope.parentSessionFile,
+			);
+			if (scope.parentSessionFile && !persisted) {
+				throw new ToolError("Vibe parent session changed before the report verdict could be persisted.");
+			}
+			try {
+				state.reports.verdict(id, action, evidence);
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				throw new ToolError(`Cannot ${action} director report "${id}": ${reason}`);
+			}
+			meta.verdict = action;
+			const verb = action === "accept" ? "Accepted" : "Rejected";
+			return `${verb} Builder report \`${id}\` (worker \`${meta.workerId}\`, turn ${meta.turn}) with external evidence.`;
+		});
+	}
+
+	/** Switch a scope strategy; slash commands only (director/swarm/flow). */
+	async setStrategy(
+		input: VibeOwnerScope | VibeParentSession,
+		strategy: VibeStrategy,
+		options?: { source?: VibeStrategySource; reason?: string },
+	): Promise<VibeStrategyState> {
+		if (!isVibeStrategy(strategy)) {
+			throw new ToolError(`Unknown Vibe strategy "${String(strategy)}". Valid: ${VIBE_STRATEGIES.join(", ")}.`);
+		}
+		const scope = this.#resolveScope(input);
+		const state = this.#scopeState(scope);
+		if (state.readonly) {
+			throw new ToolError("Vibe strategy cannot change while this scope is read-only locked.");
+		}
+		const source = options?.source ?? "command";
+		const now = Date.now();
+		const next: VibeStrategyState = {
+			requested: strategy,
+			effective: strategy,
+			source,
+			reason: options?.reason,
+			updatedAt: now,
+			readonly: state.readonly,
+		};
+		if (!isVibeOwnerScopeInput(input) && scope.parentSessionFile && input.sessionManager) {
+			const persisted = await this.#appendLifecycleEvent(
+				input,
+				{
+					version: VIBE_LIFECYCLE_VERSION,
+					id: "strategy",
+					ownerId: scope.ownerId,
+					parentSessionId: scope.parentSessionId,
+					action: "strategy",
+					strategy: next.requested,
+					...(options?.reason ? { reason: options.reason } : {}),
+					at: now,
+				},
+				scope.parentSessionFile,
+			);
+			if (!persisted) throw new ToolError("Vibe parent session changed before strategy could be persisted.");
+		}
+		state.strategy = next;
+		return this.#strategySnapshot(state);
+	}
+
+	#requireStrategy(
+		input: VibeOwnerScope | VibeParentSession,
+		strategy: "swarm" | "flow",
+		feature: string,
+	): VibeScopeState {
+		const state = this.#scopeState(input);
+		if (state.strategy.requested !== strategy) {
+			throw new ToolError(
+				`Vibe strategy "${state.strategy.requested}" does not enable ${feature}. Use /vibe-${strategy}.`,
+			);
+		}
+		return state;
+	}
+
+	/** Clear every scope-local store for one scope (compare/tests cleanup). */
+	disposeScope(input: VibeOwnerScope | VibeParentSession): void {
+		const scope = this.#resolveScope(input);
+		this.#scopeStates.delete(this.#scopeBase(scope));
+		for (const group of this.#groups.values()) {
+			if (group.scopeBase === this.#scopeBase(scope)) this.#dropUnusedGroup(group);
+		}
+		for (const [key, record] of this.#records) {
+			if (matchesScope(record, scope)) this.#records.delete(key);
+		}
+	}
+
+	#assertWorker(scope: VibeOwnerScope, workerId: string): VibeRecord {
+		const record = this.#records.get(scopeKey(scope, workerId.trim()));
+		if (!record || !matchesScope(record, scope)) {
+			throw new ToolError(`Unknown Vibe worker "${workerId}" in this scope.`);
+		}
+		if (record.state === "dead" || record.killed) {
+			throw new ToolError(`Vibe worker "${record.id}" is no longer live.`);
+		}
+		return record;
+	}
+
+	#requireText(value: unknown, field: string, max: number): string {
+		if (typeof value !== "string" || !value.trim()) throw new ToolError(`${field} must not be empty.`);
+		const trimmed = value.trim();
+		if (trimmed.length > max) throw new ToolError(`${field} exceeds ${max} characters.`);
+		return trimmed;
+	}
+
+	#optionalText(value: unknown, field: string, max: number): string | undefined {
+		if (value === undefined) return undefined;
+		if (typeof value !== "string") throw new ToolError(`${field} must be a string.`);
+		const trimmed = value.trim();
+		if (!trimmed) return undefined;
+		if (trimmed.length > max) throw new ToolError(`${field} exceeds ${max} characters.`);
+		return trimmed;
+	}
+
+	#deliverPublicMessage(
+		scope: VibeOwnerScope,
+		target: VibeRecord,
+		message: VibePublicMessage,
+	): "turn" | "steered" | "queued" {
+		const session = target.session ?? this.#records.get(scopeKey(scope, target.id))?.session;
+		const manager = target.manager ?? session?.asyncJobManager;
+		const text = prompt.render(vibeSwarmMessageTemplate, {
+			id: message.id,
+			from: message.from,
+			text: message.text,
+		});
+		const registered = this.#registeredAgent(target);
+		if (target.turn) {
+			const live = registered?.session;
+			if (live?.isStreaming && !target.turn.settling) {
+				void live.steer(text, undefined, { attribution: "agent" });
+				return "steered";
+			}
+			target.queue.push(text);
+			return "queued";
+		}
+		if (!session || !manager) {
+			throw new ToolError(`Vibe worker "${target.id}" cannot be woken without a live event session.`);
+		}
+		if (!registered || (registered.status !== "idle" && registered.status !== "parked")) {
+			throw new ToolError(`Vibe worker "${target.id}" no longer resolves to this parent session.`);
+		}
+		this.#registerTurnJob(session, manager, target, text, { first: false });
+		return "turn";
+	}
+
+	/** Worker directed public message in a swarm scope; wakes the addressed worker within budget. */
+	sendPublicMessage(scope: VibeOwnerScope, fromId: string, input: { to: string; text: string }): VibePublicMessage {
+		const sender = this.#assertWorker(scope, fromId);
+		const state = this.#requireStrategy(scope, "swarm", "public messaging");
+		if (input.to.trim() === "*") {
+			throw new ToolError("Workers cannot broadcast; address one worker session id.");
+		}
+		const to = this.#requireText(input.to, "Message target", 120);
+		const target = this.#records.get(scopeKey(scope, to));
+		if (!target || !matchesScope(target, scope) || target.killed || target.state === "dead") {
+			throw new ToolError(`Unknown live Vibe worker "${to}" in this scope.`);
+		}
+		if (target.id === sender.id) throw new ToolError("A worker cannot send a public message to itself.");
+		if (state.wakeBudgetUsed >= VIBE_SWARM_WAKE_BUDGET) {
+			throw new ToolError(`Swarm wake budget exhausted (${VIBE_SWARM_WAKE_BUDGET} public-message wakes per scope).`);
+		}
+		const text = this.#requireText(input.text, "Message text", 2000);
+		const message: VibePublicMessage = {
+			id: `msg-${Snowflake.next()}`,
+			from: fromId,
+			to,
+			text,
+			createdAt: Date.now(),
+		};
+		this.#deliverPublicMessage(scope, target, message);
+		state.messages.push(message);
+		state.wakeBudgetUsed += 1;
+		state.workerWakeups += 1;
+		return { ...message };
+	}
+
+	listPublicMessages(
+		input: VibeOwnerScope | VibeParentSession,
+		actorId?: string,
+		filter?: { limit?: number; after?: number },
+	): VibePublicMessage[] {
+		const scope = this.#resolveScope(input);
+		if (actorId !== undefined) this.#assertWorker(scope, actorId);
+		this.#requireStrategy(scope, "swarm", "public messaging");
+		const state = this.#scopeState(scope);
+		const after = filter?.after ?? 0;
+		const limit = Math.max(1, Math.min(100, Math.trunc(filter?.limit ?? 100)));
+		return state.messages
+			.filter(message => message.createdAt > after)
+			.slice(-limit)
+			.map(message => ({ ...message }));
+	}
+
+	#validateFlowTasks(
+		existing: readonly VibeFlowTask[],
+		tasks: readonly VibeFlowTaskInput[],
+	): Array<{
+		input: VibeFlowTaskInput;
+		id: string;
+		name?: string;
+		prompt: string;
+		dependsOn: string[];
+		group?: string;
+	}> {
+		if (tasks.length === 0) throw new ToolError("At least one flow task is required.");
+		const known = new Map<string, string[]>();
+		for (const task of existing) known.set(task.id, [...task.dependsOn]);
+		const batch: Array<{
+			input: VibeFlowTaskInput;
+			id: string;
+			name?: string;
+			prompt: string;
+			dependsOn: string[];
+			group?: string;
+		}> = [];
+		for (const [index, task] of tasks.entries()) {
+			if (!task || typeof task !== "object") throw new ToolError(`Flow task[${index}] must be an object.`);
+			const id = this.#requireText(task.id, `Flow task[${index}] id`, 48);
+			if (!/^[A-Za-z0-9._-]+$/.test(id)) {
+				throw new ToolError(`Flow task id "${id}" must match [A-Za-z0-9._-].`);
+			}
+			if (known.has(id)) throw new ToolError(`Duplicate flow task id "${id}".`);
+			const prompt = this.#requireText(task.prompt, `Flow task "${id}" prompt`, 20000);
+			const dependsOn = [
+				...new Set(
+					(task.dependsOn ?? []).map((dep, depIndex) =>
+						this.#requireText(dep, `Flow task "${id}" dependency[${depIndex}]`, 48),
+					),
+				),
+			];
+			if (dependsOn.includes(id)) throw new ToolError(`Flow task "${id}" cannot depend on itself.`);
+			const group = this.#optionalText(task.group, `Flow task "${id}" group`, 48);
+			if (group !== undefined && !/^[A-Za-z0-9._-]+$/.test(group)) {
+				throw new ToolError(`Flow task "${id}" group must match [A-Za-z0-9._-].`);
+			}
+			const name = this.#optionalText(task.name, `Flow task "${id}" name`, 48);
+			known.set(id, dependsOn);
+			batch.push({ input: task, id, ...(name ? { name } : {}), prompt, dependsOn, ...(group ? { group } : {}) });
+		}
+		for (const item of batch) {
+			for (const dep of item.dependsOn) {
+				if (!known.has(dep)) throw new ToolError(`Flow task "${item.id}" depends on unknown task "${dep}".`);
+			}
+		}
+		// Kahn cycle detection over the combined graph.
+		const indegree = new Map<string, number>();
+		const dependents = new Map<string, string[]>();
+		for (const id of known.keys()) {
+			indegree.set(id, known.get(id)?.length ?? 0);
+			dependents.set(id, []);
+		}
+		for (const [id, deps] of known) {
+			for (const dep of deps) dependents.get(dep)?.push(id);
+		}
+		const queue = [...indegree].filter(([, degree]) => degree === 0).map(([id]) => id);
+		let visited = 0;
+		while (queue.length > 0) {
+			const id = queue.shift()!;
+			visited++;
+			for (const child of dependents.get(id) ?? []) {
+				const next = (indegree.get(child) ?? 0) - 1;
+				indegree.set(child, next);
+				if (next === 0) queue.push(child);
+			}
+		}
+		if (visited !== known.size) throw new ToolError("Flow task dependency graph contains a cycle.");
+		return batch;
+	}
+
+	#buildFlowPrompt(state: VibeScopeState, task: VibeFlowTask): string {
+		const doneDeps = task.dependsOn
+			.map(id => state.flow.find(item => item.id === id))
+			.filter((item): item is VibeFlowTask => item !== undefined);
+		if (doneDeps.length === 0) return task.prompt;
+		const lines = doneDeps.map(dep => {
+			const result = (dep.result ?? "").trim();
+			const sliced = result.length > 1200 ? `${result.slice(0, 1200)}…` : result || "(no output)";
+			return `- ${dep.id} (session ${dep.sessionId ?? "?"}): ${sliced}`;
+		});
+		return prompt.render(vibeFlowTaskTemplate, {
+			prompt: task.prompt,
+			dependencies: lines.join("\n"),
+		});
+	}
+
+	async #startFlowTask(session: ToolSession, scope: VibeOwnerScope, task: VibeFlowTask): Promise<void> {
+		const state = this.#scopeState(scope);
+		const renderedPrompt = this.#buildFlowPrompt(state, task);
+		task.state = "running";
+		task.updatedAt = Date.now();
+		try {
+			const outcome = await this.#withTerminationLock(scope, () =>
+				this.#spawnLocked(
+					session,
+					scope,
+					{
+						prompt: renderedPrompt,
+						...(task.name ? { name: task.name } : {}),
+						...(task.group ? { group: task.group } : {}),
+					},
+					{ flowTaskId: task.id },
+				),
+			);
+			task.sessionId = outcome.id;
+			task.updatedAt = Date.now();
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			task.state = "failed";
+			task.failure = reason;
+			task.updatedAt = Date.now();
+			this.#propagateFlowFailure(state, task.id, reason);
+		}
+	}
+
+	#propagateFlowFailure(state: VibeScopeState, failedId: string, reason: string): void {
+		const blocked = new Set<string>([failedId]);
+		let changed = true;
+		while (changed) {
+			changed = false;
+			for (const task of state.flow) {
+				if (task.state !== "pending") continue;
+				if (!task.dependsOn.some(dep => blocked.has(dep))) continue;
+				task.state = "blocked";
+				task.failure = `dependency ${failedId} failed: ${reason}`;
+				task.updatedAt = Date.now();
+				blocked.add(task.id);
+				changed = true;
+			}
+		}
+	}
+
+	async #startReadyFlowTasks(session: ToolSession, scope: VibeOwnerScope): Promise<void> {
+		const state = this.#scopeState(scope);
+		const byId = new Map(state.flow.map(task => [task.id, task]));
+		for (const task of state.flow) {
+			if (task.state !== "pending") continue;
+			if (!task.dependsOn.every(dep => byId.get(dep)?.state === "done")) continue;
+			await this.#startFlowTask(session, scope, task);
+		}
+	}
+
+	/** Add a validated flow task DAG; ready tasks spawn immediately and dependents inherit results. */
+	async addFlowTasks(session: ToolSession, tasks: readonly VibeFlowTaskInput[]): Promise<VibeFlowTask[]> {
+		const scope = this.#resolveScope(session);
+		const state = this.#requireStrategy(scope, "flow", "flow tasks");
+		const batch = this.#validateFlowTasks(state.flow, tasks);
+		const now = Date.now();
+		const added: VibeFlowTask[] = batch.map(item => ({
+			id: item.id,
+			prompt: item.prompt,
+			...(item.name ? { name: item.name } : {}),
+			dependsOn: [...item.dependsOn],
+			...(item.group ? { group: item.group } : {}),
+			state: "pending",
+			createdAt: now,
+			updatedAt: now,
+		}));
+		state.flow.push(...added);
+		await this.#startReadyFlowTasks(session, scope);
+		return added.map(task => ({ ...task, dependsOn: [...task.dependsOn] }));
+	}
+
+	listFlowTasks(input: VibeOwnerScope | VibeParentSession, actorId?: string): VibeFlowTask[] {
+		const scope = this.#resolveScope(input);
+		if (actorId !== undefined) this.#assertWorker(scope, actorId);
+		this.#requireStrategy(scope, "flow", "flow tasks");
+		return this.#scopeState(scope).flow.map(task => ({ ...task, dependsOn: [...task.dependsOn] }));
+	}
+
+	async quiesceScope(input: VibeOwnerScope | VibeParentSession): Promise<void> {
+		const scope = this.#resolveScope(input);
+		const records = [...this.#records.values()].filter(record => matchesScope(record, scope));
+		if (records.length === 0) return;
+		const managers = new Set<AsyncJobManagerApi>();
+		const settledJobs: Promise<unknown>[] = [];
+		const canceledJobIds: string[] = [];
+		for (const record of records) {
+			record.queue.length = 0;
+			record.quiescing = true;
+			const manager = record.manager ?? record.session?.asyncJobManager;
+			if (manager) managers.add(manager);
+			if (record.turn) {
+				const jobId = record.turn.jobId;
+				canceledJobIds.push(jobId);
+				if (manager) {
+					manager.cancel(jobId, { ownerId: record.ownerId });
+					const job = manager.getJob(jobId);
+					if (job) settledJobs.push(job.promise);
+				}
+			}
+			for (const jobId of record.turnJobIds) canceledJobIds.push(jobId);
+		}
+		const deadline = Date.now() + this.#teardownGraceMs;
+		const remaining = Math.max(1, deadline - Date.now());
+		if (settledJobs.length > 0) {
+			const timeout = Promise.withResolvers<void>();
+			const timer = setTimeout(timeout.resolve, remaining);
+			timer.unref?.();
+			try {
+				await Promise.race([Promise.allSettled(settledJobs), timeout.promise]);
+			} finally {
+				clearTimeout(timer);
+			}
+		}
+		for (const manager of managers) {
+			manager.consumeJobResults(canceledJobIds);
+			// A cancelled job that settled before cancel could still hold a strict group wave member.
+			manager.acknowledgeDeliveries(canceledJobIds);
+		}
+		for (const record of records) {
+			record.quiescing = false;
+			if (!record.turn || !canceledJobIds.includes(record.turn.jobId)) continue;
+			record.turn = undefined;
+			record.live = undefined;
+			record.lastActivityAt = Date.now();
+			if (!record.killed && record.state !== "dead") record.state = "idle";
+		}
 	}
 
 	async #appendLifecycleEvent(
@@ -503,6 +1409,84 @@ export class VibeSessionRegistry {
 		return manager;
 	}
 
+	#ensureGroupWatcher(session: ToolSession, scopeBase: string): boolean {
+		if (this.#groupWatchers.has(scopeBase)) return true;
+		const handle = session.getAgentSession?.();
+		if (!handle || typeof handle.subscribe !== "function" || handle.isStreaming === false) return false;
+		let unsubscribe: (() => void) | undefined;
+		try {
+			unsubscribe = handle.subscribe(event => {
+				if (event.type !== "turn_end" && event.type !== "agent_end" && event.type !== "agent_pause") return;
+				this.#sealGroups(scopeBase);
+			});
+		} catch (error) {
+			logger.warn("vibe: failed to watch parent turn boundary for delivery group", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return false;
+		}
+		if (typeof unsubscribe !== "function") return false;
+		this.#groupWatchers.set(scopeBase, unsubscribe);
+		return true;
+	}
+
+	#pruneGroupWatcher(scopeBase: string): void {
+		for (const group of this.#groups.values()) {
+			if (group.scopeBase === scopeBase) return;
+		}
+		const unsubscribe = this.#groupWatchers.get(scopeBase);
+		if (!unsubscribe) return;
+		this.#groupWatchers.delete(scopeBase);
+		try {
+			unsubscribe();
+		} catch (error) {
+			logger.warn("vibe: failed to release group turn watcher", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+	}
+
+	#resolveGroup(
+		session: ToolSession,
+		scope: VibeOwnerScope,
+		name: string,
+		manager: AsyncJobManagerApi,
+	): { group: VibeGroup; created: boolean } | undefined {
+		const key = scopeKey(scope, `group:${name}`);
+		const current = this.#groups.get(key);
+		if (current) return { group: current, created: false };
+		const scopeBase = scopeKey(scope, "");
+		if (!this.#ensureGroupWatcher(session, scopeBase)) return undefined;
+		const group: VibeGroup = {
+			key,
+			scopeBase,
+			ownerId: scope.ownerId,
+			manager,
+			deliveryGroup: `${STRICT_DELIVERY_GROUP_PREFIX}vibe:${crypto.randomUUID()}`,
+		};
+		this.#groups.set(key, group);
+		return { group, created: true };
+	}
+
+	#dropUnusedGroup(group: VibeGroup): void {
+		if (this.#groups.get(group.key) === group) this.#groups.delete(group.key);
+		this.#pruneGroupWatcher(group.scopeBase);
+	}
+
+	#sealGroup(group: VibeGroup): void {
+		group.manager.sealDeliveryGroup(group.ownerId, group.deliveryGroup);
+		if (this.#groups.get(group.key) === group) this.#groups.delete(group.key);
+		this.#pruneGroupWatcher(group.scopeBase);
+	}
+
+	#sealGroups(scopeBase: string): void {
+		for (const group of this.#groups.values()) {
+			if (group.scopeBase !== scopeBase) continue;
+			this.#sealGroup(group);
+		}
+		this.#pruneGroupWatcher(scopeBase);
+	}
+
 	#record(scope: VibeOwnerScope, id: string): VibeRecord {
 		const record = this.#records.get(scopeKey(scope, id.trim()));
 		if (!record || !matchesScope(record, scope)) {
@@ -544,8 +1528,8 @@ export class VibeSessionRegistry {
 	 * tool, and streamed text tail. All strings are one-line sanitized here so
 	 * renderers can print them verbatim.
 	 */
-	screens(session: ToolSession, ids?: string[]): VibeScreenSnapshot[] {
-		const scope = this.ownerScope(session);
+	screens(input: VibeOwnerScope | VibeParentSession, ids?: string[]): VibeScreenSnapshot[] {
+		const scope = this.#resolveScope(input);
 		const wanted = ids?.length ? new Set(ids.map(id => id.trim())) : undefined;
 		const records: VibeRecord[] = [];
 		for (const record of this.#records.values()) {
@@ -558,6 +1542,7 @@ export class VibeSessionRegistry {
 		return records.map(record => ({
 			id: record.id,
 			cli: record.cli,
+			...(record.role ? { role: record.role } : {}),
 			state: record.state,
 			killed: record.killed,
 			model: record.resolvedModel,
@@ -579,12 +1564,24 @@ export class VibeSessionRegistry {
 		}));
 	}
 
+	/** Scope-addressed alias of {@link screens} for stats/compare callers without a ToolSession. */
+	screensForScope(input: VibeOwnerScope | VibeParentSession, ids?: string[]): VibeScreenSnapshot[] {
+		return this.screens(input, ids);
+	}
+
 	#persistedIds(session: VibeParentSession, scope: VibeOwnerScope): Set<string> {
 		const ids = new Set<string>();
 		for (const entry of session.sessionManager?.getEntries() ?? []) {
 			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
 			const event = parseLifecycleEvent(entry.data);
-			if (event?.ownerId === scope.ownerId && event.parentSessionId === scope.parentSessionId) ids.add(event.id);
+			if (
+				event &&
+				event.action !== "strategy" &&
+				event.ownerId === scope.ownerId &&
+				event.parentSessionId === scope.parentSessionId
+			) {
+				ids.add(event.id);
+			}
 		}
 		for (const record of this.#records.values()) {
 			if (matchesScope(record, scope)) ids.add(record.id);
@@ -705,15 +1702,47 @@ export class VibeSessionRegistry {
 		const scope = this.ownerScope(session);
 		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
 		const terminalIntents = new Map<string, VibeTombstoneReason>();
+		let persistedStrategy: VibeStrategy | undefined;
+		let invalidStrategy = false;
 		for (const entry of sessionManager.getEntries()) {
 			if (entry.type !== "custom" || entry.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
 			const event = parseLifecycleEvent(entry.data);
-			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
+			if (!event) {
+				const raw =
+					typeof entry.data === "object" && entry.data !== null
+						? (entry.data as Record<string, unknown>)
+						: undefined;
+				if (
+					raw?.action === "strategy" &&
+					raw.ownerId === scope.ownerId &&
+					raw.parentSessionId === scope.parentSessionId
+				) {
+					persistedStrategy = undefined;
+					invalidStrategy = true;
+				}
+				continue;
+			}
+			if (event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
 			if (event.action === "spawn") allSpawns.set(event.id, event);
 			else if (event.action === "tombstone") terminalIntents.set(event.id, event.reason);
-			else if (event.action === "tombstone-revoked" && terminalIntents.get(event.id) === "mode-exit") {
+			else if (event.action === "strategy") {
+				persistedStrategy = event.strategy;
+				invalidStrategy = false;
+			} else if (event.action === "tombstone-revoked" && terminalIntents.get(event.id) === "mode-exit") {
 				terminalIntents.delete(event.id);
 			}
+		}
+		if (persistedStrategy || invalidStrategy) {
+			const state = this.#scopeState(scope);
+			const strategy = persistedStrategy ?? DEFAULT_VIBE_STRATEGY;
+			state.strategy = {
+				requested: strategy,
+				effective: strategy,
+				source: "restored",
+				reason: persistedStrategy ? "restored" : "removed strategy fallback",
+				updatedAt: Date.now(),
+				readonly: state.readonly,
+			};
 		}
 
 		const candidates = new Map<string, VibeRestoreCandidate>();
@@ -790,6 +1819,7 @@ export class VibeSessionRegistry {
 			this.#records.set(key, {
 				id: spawn.id,
 				cli: spawn.cli,
+				role: spawn.role,
 				ownerId: scope.ownerId,
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
@@ -811,66 +1841,230 @@ export class VibeSessionRegistry {
 				killed: false,
 				suspended: false,
 				terminalPersisted: false,
+				turnJobIds: [],
 			});
 			restored++;
 		}
+		this.#replayDirectorReports(sessionManager.getBranch(), scope);
 		return restored;
 	}
 
+	/** Validate public spawn arguments (strict fields; director-only role/reports; builder start gate). */
+	#validateSpawnArgs(
+		session: ToolSession,
+		scope: VibeOwnerScope,
+		raw: unknown,
+	): { args: VibeSpawnArgs; extra?: VibeSpawnExtra } {
+		if (!isRecord(raw)) throw new ToolError("Vibe spawn arguments must be an object.");
+		for (const key of Object.keys(raw)) {
+			if (!Object.hasOwn(VIBE_SPAWN_ARG_KEYS, key)) {
+				throw new ToolError(`Unknown vibe_spawn field "${key}"; role/reports aliases are not accepted.`);
+			}
+		}
+		if (typeof raw.prompt !== "string" || raw.prompt.trim().length === 0) {
+			throw new ToolError("Vibe spawn prompt must not be empty.");
+		}
+		if (raw.name !== undefined && typeof raw.name !== "string") {
+			throw new ToolError("Vibe spawn name must be a string.");
+		}
+		if (raw.group !== undefined && typeof raw.group !== "string") {
+			throw new ToolError("Vibe spawn group must be a string.");
+		}
+		const state = this.#scopeState(scope);
+		const director = state.strategy.requested === "director";
+		const role = raw.role;
+		const reports = raw.reports;
+		const hasRole = role !== undefined;
+		const hasReports = reports !== undefined;
+		if (!director && (hasRole || hasReports)) {
+			throw new ToolError("vibe_spawn role/reports are available only in the director strategy.");
+		}
+		if (hasRole && !isDirectorRole(role)) {
+			throw new ToolError(`Unknown Vibe worker role "${String(role)}". Valid: ${DIRECTOR_ROLES.join(", ")}.`);
+		}
+		let reportIds: string[] | undefined;
+		if (hasReports) {
+			if (!Array.isArray(reports)) throw new ToolError("vibe_spawn reports must be an array of report ids.");
+			const unique: string[] = [];
+			const seen = new Set<string>();
+			for (const [index, value] of reports.entries()) {
+				if (typeof value !== "string") {
+					throw new ToolError(`vibe_spawn reports[${index}] must be a string report id.`);
+				}
+				const id = value.trim();
+				if (!id || id.length > 64) {
+					throw new ToolError(`vibe_spawn reports[${index}] must be a non-empty report id.`);
+				}
+				if (seen.has(id)) continue;
+				seen.add(id);
+				unique.push(id);
+			}
+			if (unique.length > VIBE_DIRECTOR_BRIEF_MAX_REPORTS) {
+				throw new ToolError(
+					`At most ${VIBE_DIRECTOR_BRIEF_MAX_REPORTS} reports may be selected for a worker brief.`,
+				);
+			}
+			reportIds = unique;
+		}
+		if (role === "builder" && (state.readonly || session.getPlanModeState?.()?.enabled === true)) {
+			throw new ToolError(
+				"Builder workers can only be started explicitly while this scope is not read-only locked and not in plan mode.",
+			);
+		}
+		const selectedReports = reportIds ? this.#resolveBriefReports(state, reportIds) : undefined;
+		const args: VibeSpawnArgs = {
+			prompt: raw.prompt,
+			...(typeof raw.name === "string" ? { name: raw.name } : {}),
+			...(typeof raw.group === "string" ? { group: raw.group } : {}),
+			...(isDirectorRole(role) ? { role } : {}),
+			...(reportIds ? { reports: reportIds } : {}),
+		};
+		return { args, ...(selectedReports ? { extra: { selectedReports } } : {}) };
+	}
+
+	/** Resolve director-selected same-scope report snapshots; bounds count and total size. */
+	#resolveBriefReports(state: VibeScopeState, ids: readonly string[]): VibeBriefReport[] {
+		let total = 0;
+		const selected: VibeBriefReport[] = [];
+		for (const id of ids) {
+			const meta = state.reportIndex.get(id);
+			if (!meta) {
+				throw new ToolError(`Unknown, expired, or cross-scope director report "${id}".`);
+			}
+			let content: string;
+			try {
+				content = state.reports.read(id);
+			} catch {
+				throw new ToolError(`Unknown, expired, or cross-scope director report "${id}".`);
+			}
+			total += content.length;
+			if (total > VIBE_DIRECTOR_BRIEF_MAX_REPORT_CHARS) {
+				throw new ToolError(
+					`Selected director reports exceed the ${VIBE_DIRECTOR_BRIEF_MAX_REPORT_CHARS}-character brief limit.`,
+				);
+			}
+			selected.push({ id, workerId: meta.workerId, turn: meta.turn, role: meta.role, content });
+		}
+		return selected;
+	}
+
+	/** Render the role/reports/handoff brief prepended to a worker's first prompt. */
+	#renderDirectorBrief(
+		role: DirectorRole | undefined,
+		promptText: string,
+		selectedReports: readonly VibeBriefReport[],
+		handoff?: VibeBriefHandoff,
+	): string {
+		return prompt.render(vibeDirectorBriefTemplate, {
+			prompt: promptText,
+			hasRole: role !== undefined,
+			isExplorer: role === "explorer",
+			isReviewer: role === "reviewer",
+			isBuilder: role === "builder",
+			reports: selectedReports,
+			hasReports: selectedReports.length > 0,
+			handoff: handoff ?? { fromWorkerId: "", reason: "", facts: "" },
+			hasHandoff: handoff !== undefined,
+		});
+	}
+
 	/** Spawn a persistent worker session and start its first turn in the background. */
-	async spawn(session: ToolSession, args: { cli: VibeCli; name?: string; prompt: string }): Promise<VibeSpawnOutcome> {
+	async spawn(session: ToolSession, args: VibeSpawnArgs): Promise<VibeSpawnOutcome> {
 		const scope = this.ownerScope(session);
-		return this.#withTerminationLock(scope, () => this.#spawnLocked(session, scope, args));
+		return this.#withTerminationLock(scope, () => {
+			const validated = this.#validateSpawnArgs(session, scope, args);
+			return this.#spawnLocked(session, scope, validated.args, validated.extra);
+		});
 	}
 
 	async #spawnLocked(
 		session: ToolSession,
 		scope: VibeOwnerScope,
-		args: { cli: VibeCli; name?: string; prompt: string },
+		args: VibeSpawnArgs,
+		extra?: VibeSpawnExtra,
 	): Promise<VibeSpawnOutcome> {
 		if (this.#terminatedScopes.has(scopeKey(scope, ""))) {
 			throw new ToolError("Vibe mode has exited; enter Vibe mode again before spawning a worker.");
 		}
-		const manager = this.#manager(session);
-		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
-		if (!session.agentOutputManager) {
-			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
-				sessionStorage: session.sessionManager?.getStorage?.(),
-				settings: session.settings,
-			});
+		const scopeState = this.#scopeState(scope);
+		if (scopeState.workerBudget !== undefined && scopeState.workerSpawned >= scopeState.workerBudget) {
+			scopeState.limitHits += 1;
+			throw new ToolError(`Vibe compare worker budget exceeded (${scopeState.workerBudget}).`);
 		}
-		const reservedIds = this.#persistedIds(session, scope);
-		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
-		await session.agentOutputManager.reserve(reservedIds);
-		const id = await session.agentOutputManager.allocate(args.name);
-		const parentSessionFile = scope.parentSessionFile;
-		const childSessionName = `${id}.jsonl`;
-		const childSessionFile = parentSessionFile
-			? path.resolve(parentSessionFile.slice(0, -6), childSessionName)
-			: undefined;
-		const createdAt = Date.now();
-		const record: VibeRecord = {
-			id,
-			cli: args.cli,
-			ownerId: scope.ownerId,
-			parentSessionId: scope.parentSessionId,
-			parentSessionFile,
-			childSessionFile,
-			sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
-			agent,
-			modelOverride,
-			modelRole,
-			state: "starting",
-			createdAt,
-			lastActivityAt: createdAt,
-			queue: [],
-			turnCount: 0,
-			killed: false,
-			suspended: false,
-			terminalPersisted: false,
-		};
-		const key = scopeKey(scope, id);
-		this.#records.set(key, record);
+		scopeState.workerSpawned += 1;
+		let spawnCounted = true;
+		let record: VibeRecord;
+		let childSessionName: string;
+		let childSessionFile: string | undefined;
+		let key: string;
+		let groupName: string | undefined;
+		let manager: AsyncJobManagerApi;
+		let createdAt: number;
+		let workerTask: string;
+		const role = args.role ?? extra?.role;
+		const selectedReports = extra?.selectedReports ?? [];
+		const handoff = extra?.handoff;
+		try {
+			if (args.group !== undefined) {
+				groupName = args.group.trim();
+				if (!groupName) throw new ToolError("Vibe group name must not be empty.");
+			}
+			workerTask =
+				role !== undefined || selectedReports.length > 0 || handoff !== undefined
+					? this.#renderDirectorBrief(role, args.prompt, selectedReports, handoff)
+					: args.prompt;
+			const cli: VibeCli = "good";
+			manager = this.#manager(session);
+			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, cli);
+			if (!session.agentOutputManager) {
+				session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
+					sessionStorage: session.sessionManager?.getStorage?.(),
+					settings: session.settings,
+				});
+			}
+			const reservedIds = this.#persistedIds(session, scope);
+			for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
+			await session.agentOutputManager.reserve(reservedIds);
+			const id = await session.agentOutputManager.allocate(args.name);
+			const parentSessionFile = scope.parentSessionFile;
+			childSessionName = `${id}.jsonl`;
+			childSessionFile = parentSessionFile
+				? path.resolve(parentSessionFile.slice(0, -6), childSessionName)
+				: undefined;
+			createdAt = Date.now();
+			record = {
+				id,
+				cli,
+				...(role ? { role } : {}),
+				ownerId: scope.ownerId,
+				parentSessionId: scope.parentSessionId,
+				parentSessionFile,
+				childSessionFile,
+				sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
+				agent,
+				modelOverride,
+				modelRole,
+				state: "starting",
+				createdAt,
+				lastActivityAt: createdAt,
+				queue: [],
+				turnCount: 0,
+				killed: false,
+				suspended: false,
+				terminalPersisted: false,
+				...(extra?.flowTaskId ? { flowTaskId: extra.flowTaskId } : {}),
+				session,
+				manager,
+				turnJobIds: [],
+			};
+			record.vibeWorker = this.#workerAccess(session, scope, record);
+			key = scopeKey(scope, record.id);
+			this.#records.set(key, record);
+		} catch (error) {
+			scopeState.workerSpawned = Math.max(0, scopeState.workerSpawned - 1);
+			spawnCounted = false;
+			throw error;
+		}
 		let spawnPersisted = false;
 		try {
 			if (childSessionFile) {
@@ -879,18 +2073,34 @@ export class VibeSessionRegistry {
 					{
 						...this.#eventBase(record),
 						action: "spawn",
-						cli: args.cli,
-						agent: agent.name,
+						cli: record.cli,
+						agent: record.agent.name,
 						childSessionFile: childSessionName,
 						createdAt,
+						...(role ? { role } : {}),
 					},
 					record.parentSessionFile,
 				);
 				if (!spawnPersisted) throw new ToolError("Vibe parent session changed before the worker could start.");
 			}
-			const jobId = this.#registerTurnJob(session, manager, record, args.prompt, { first: true });
-			return { id, jobId };
+			const resolved = groupName ? this.#resolveGroup(session, scope, groupName, manager) : undefined;
+			let jobId: string;
+			try {
+				jobId = this.#registerTurnJob(session, manager, record, workerTask, {
+					first: true,
+					group: resolved?.group,
+				});
+			} catch (error) {
+				if (resolved?.created) this.#dropUnusedGroup(resolved.group);
+				throw error;
+			}
+			spawnCounted = false;
+			return { id: record.id, jobId };
 		} catch (error) {
+			if (spawnCounted) {
+				scopeState.workerSpawned = Math.max(0, scopeState.workerSpawned - 1);
+				spawnCounted = false;
+			}
 			record.killed = true;
 			record.state = "dead";
 			record.lastActivityAt = Date.now();
@@ -940,6 +2150,15 @@ export class VibeSessionRegistry {
 
 		if (!registered || (registered.status !== "idle" && registered.status !== "parked")) {
 			throw new ToolError(`Vibe session "${record.id}" no longer resolves to this parent session.`);
+		}
+		if (record.role === "explorer") {
+			const reason = this.#explorerRotationReason(record);
+			if (reason) {
+				const outcome = await this.#withTerminationLock(scope, () =>
+					this.#rotateExplorer(session, scope, record, message, reason),
+				);
+				return { id: outcome.id, mode: "turn", jobId: outcome.jobId };
+			}
 		}
 
 		const manager = this.#manager(session);
@@ -1089,7 +2308,9 @@ export class VibeSessionRegistry {
 			record.lastActivityAt = Date.now();
 			record.lastActivity = "suspended for parent-session switch";
 			this.#records.delete(scopeKey(scope, record.id));
-			if (record.turn && manager) manager.cancel(record.turn.jobId, { ownerId: record.ownerId });
+			if (record.turn && manager) {
+				manager.cancel(record.turn.jobId, { ownerId: record.ownerId });
+			}
 		}
 		const deadline = Date.now() + this.#teardownGraceMs;
 		const cleanup = teardown.map(entry => ({
@@ -1170,7 +2391,10 @@ export class VibeSessionRegistry {
 			for (let index = entries.length - 1; index >= 0; index--) {
 				const entry = entries[index];
 				if (entry.type !== "mode_change") continue;
-				if (entry.mode === "none") return 0;
+				if (entry.mode === "none") {
+					this.#resetTransientScopeState(scope);
+					return 0;
+				}
 				break;
 			}
 		}
@@ -1193,6 +2417,7 @@ export class VibeSessionRegistry {
 				this.#killRecord(record, session.asyncJobManager, session, "mode-exit", true, teardownDeadline),
 			),
 		);
+		this.#resetTransientScopeState(scope);
 		return records.length;
 	}
 
@@ -1331,6 +2556,168 @@ export class VibeSessionRegistry {
 			});
 	}
 
+	#recordScope(record: VibeRecord): VibeOwnerScope {
+		return {
+			ownerId: record.ownerId,
+			parentSessionId: record.parentSessionId,
+			parentSessionFile: record.parentSessionFile,
+		};
+	}
+
+	#workerTags(scope: VibeOwnerScope): VibeWorkerCapability[] {
+		const strategy = this.#scopeState(scope).strategy.requested;
+		if (strategy === "swarm") return ["swarm-message"];
+		if (strategy === "flow") return ["flow-task"];
+		return [];
+	}
+
+	#workerAccess(session: ToolSession, scope: VibeOwnerScope, record: VibeRecord): VibeWorkerAccess {
+		const state = this.#scopeState(scope);
+		// Explorer/Reviewer roles are always read-only, across restarts and strategy switches.
+		const roleReadonly = record.role === "explorer" || record.role === "reviewer";
+		const readonly = roleReadonly || state.readonly || session.getPlanModeState?.()?.enabled === true;
+		const capabilities = this.#workerTags(scope);
+		const tools: CustomTool[] = createVibeWorkerTools({
+			registry: this,
+			scope,
+			workerId: record.id,
+			capabilities,
+		});
+		return {
+			strategy: state.strategy.effective,
+			builtinTools: readonly ? VIBE_PLAN_READONLY_TOOLS : "agent",
+			tools,
+			capabilities,
+		};
+	}
+
+	#rememberReportMeta(
+		state: VibeScopeState,
+		report: Pick<DirectorReport, "id" | "workerId" | "turn" | "role">,
+	): boolean {
+		const existing = state.reportIndex.get(report.id);
+		const isNew = existing === undefined;
+		state.reportIndex.set(report.id, {
+			id: report.id,
+			workerId: report.workerId,
+			turn: report.turn,
+			role: report.role,
+			...(existing?.verdict ? { verdict: existing.verdict } : {}),
+		});
+		if (state.reportIndex.size > DIRECTOR_REPORT_MAX_COUNT) {
+			const oldest = state.reportIndex.keys().next().value;
+			if (oldest !== undefined) state.reportIndex.delete(oldest);
+		}
+		return isNew;
+	}
+
+	/** Replay validated owner/parent report and verdict custom entries in journal order. */
+	#replayDirectorReports(entries: readonly unknown[], scope: VibeOwnerScope): void {
+		const state = this.#scopeState(scope);
+		for (const raw of entries) {
+			if (!isRecord(raw) || raw.type !== "custom" || raw.customType !== VIBE_LIFECYCLE_CUSTOM_TYPE) continue;
+			const event = parseLifecycleEvent(raw.data);
+			if (!event || event.ownerId !== scope.ownerId || event.parentSessionId !== scope.parentSessionId) continue;
+			if (event.action === "report") {
+				const report = event.report;
+				try {
+					state.reports.restore(report);
+					if (!state.reportIndex.has(report.id)) {
+						// Confirm the archive actually accepted this single report before indexing it.
+						state.reports.read(report.id);
+						this.#rememberReportMeta(state, report);
+					}
+				} catch (error) {
+					// Malformed or expired report entries must never prevent a session from opening.
+					logger.debug("vibe: ignored invalid director report during replay", {
+						reportId: report.id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			} else if (event.action === "report-verdict") {
+				if (event.evidence.trim().length === 0) continue;
+				try {
+					state.reports.verdict(event.reportId, event.decision, event.evidence);
+					const meta = state.reportIndex.get(event.reportId);
+					if (meta) meta.verdict = event.decision;
+				} catch (error) {
+					// Expired reports, duplicates, or tampered verdicts must never prevent a session from opening.
+					logger.debug("vibe: ignored stale or duplicate director verdict during replay", {
+						reportId: event.reportId,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+		}
+	}
+
+	#workerContextPercent(record: VibeRecord): number | undefined {
+		const session = this.#registeredAgent(record)?.session;
+		if (!session || !hasVibeContextUsage(session)) return undefined;
+		try {
+			const usage = session.getContextUsage();
+			if (!usage) return undefined;
+			if (typeof usage.percent === "number" && Number.isFinite(usage.percent)) return usage.percent;
+			if (
+				typeof usage.tokens === "number" &&
+				typeof usage.contextWindow === "number" &&
+				usage.contextWindow > 0 &&
+				Number.isFinite(usage.tokens)
+			) {
+				return (usage.tokens / usage.contextWindow) * 100;
+			}
+		} catch {
+			return undefined;
+		}
+		return undefined;
+	}
+
+	#explorerRotationReason(record: VibeRecord): string | undefined {
+		if (record.role !== "explorer") return undefined;
+		if (record.turnCount >= VIBE_EXPLORER_MAX_TURNS) {
+			return `bounded turn limit (${VIBE_EXPLORER_MAX_TURNS} turns) reached`;
+		}
+		const percent = this.#workerContextPercent(record);
+		if (percent !== undefined && percent >= VIBE_EXPLORER_CONTEXT_PRESSURE_PERCENT) {
+			return `high context pressure (${Math.round(percent)}% of context window)`;
+		}
+		return undefined;
+	}
+
+	/** Rotate an idle Explorer into a fresh same-scope session at a natural boundary. */
+	async #rotateExplorer(
+		session: ToolSession,
+		scope: VibeOwnerScope,
+		record: VibeRecord,
+		message: string,
+		reason: string,
+	): Promise<VibeSpawnOutcome> {
+		const scopeState = this.#scopeState(scope);
+		const latest = scopeState.reports.latest(record.id);
+		const facts = latest ? explorerHandoffFacts(latest.output) : "";
+		const outcome = await this.#spawnLocked(
+			session,
+			scope,
+			{ prompt: message },
+			{
+				role: "explorer",
+				...(record.flowTaskId ? { flowTaskId: record.flowTaskId } : {}),
+				handoff: { fromWorkerId: record.id, reason, facts },
+			},
+		);
+		try {
+			await this.#killRecord(record, undefined, session, "unrecoverable");
+		} catch (error) {
+			logger.warn("vibe: failed to persist rotated explorer tombstone", {
+				id: record.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		record.lastActivity = firstLine(`rotated to ${outcome.id}: ${reason}`);
+		record.lastActivityAt = Date.now();
+		return outcome;
+	}
+
 	/** Build the ExecutorOptions for a first spawn, mirroring the `task`/eval-bridge plumbing. */
 	async #buildSpawnOptions(
 		session: ToolSession,
@@ -1348,6 +2735,9 @@ export class VibeSessionRegistry {
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
+		const scope = this.#recordScope(record);
+		const access = this.#workerAccess(session, scope, record);
+		record.vibeWorker = access;
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
@@ -1355,6 +2745,8 @@ export class VibeSessionRegistry {
 			task: message,
 			assignment: message,
 			description: `vibe ${record.cli} session`,
+			context: prompt.render(vibeWorkerPrompt),
+			vibeWorker: access,
 			index: 0,
 			id: record.id,
 			taskDepth: session.taskDepth ?? 0,
@@ -1413,8 +2805,10 @@ export class VibeSessionRegistry {
 		manager: AsyncJobManagerApi,
 		record: VibeRecord,
 		message: string,
-		options: { first: boolean },
+		options: { first: boolean; group?: VibeGroup },
 	): string {
+		record.session = session;
+		record.manager = manager;
 		const turnIndex = record.turnCount + 1;
 		const turn: VibeTurn = {
 			jobId: "",
@@ -1442,7 +2836,7 @@ export class VibeSessionRegistry {
 
 		const jobId = manager.register(
 			"task",
-			`vibe ${record.cli} ${record.id}: ${firstLine(message, 60)}`,
+			`vibe ${record.id}: ${firstLine(message, 60)}`,
 			async ({ jobId: ownJobId, signal }) => {
 				record.state = "running";
 				record.turnCount = turnIndex;
@@ -1472,23 +2866,67 @@ export class VibeSessionRegistry {
 								eventBus: session.eventBus,
 								subagentEventBus: session.subagentEventBus,
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
+								vibeWorker: this.#workerAccess(session, this.#recordScope(record), record),
 							});
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result, signal);
 				} catch (error) {
 					if (error instanceof VibeTurnError) throw error;
 					await this.#finishTurn(session, manager, record, ownJobId, signal);
+					if (error instanceof VibeWorkerReprovisionRequiredError && !record.killed && !record.quiescing) {
+						return await this.#handoffWorker(session, record, message, error);
+					}
 					const reason = error instanceof Error ? error.message : String(error);
 					record.lastActivity = firstLine(`turn failed: ${reason}`);
-					throw new VibeTurnError(
-						`[vibe:${record.id} cli=${record.cli} turn=${turnIndex}] turn failed: ${reason}`,
-					);
+					if (!record.quiescing) await this.#handleTurnFailure(session, record, reason);
+					throw new VibeTurnError(`[vibe:${record.id} turn=${turnIndex}] turn failed: ${reason}`);
 				}
 			},
-			{ id: `${record.id}-t${turnIndex}`, agentId: record.id, ownerId: record.ownerId },
+			{
+				id: `${record.id}-t${turnIndex}`,
+				agentId: record.id,
+				ownerId: record.ownerId,
+				...(options.group ? { deliveryGroup: options.group.deliveryGroup } : {}),
+			},
 		);
 		turn.jobId = jobId;
+		record.turnJobIds.push(jobId);
 		record.turn = turn;
 		return jobId;
+	}
+
+	/** Replace a worker whose tool profile widened/changed with a fresh handoff session. */
+	async #handoffWorker(
+		session: ToolSession,
+		record: VibeRecord,
+		message: string,
+		error: VibeWorkerReprovisionRequiredError,
+	): Promise<AsyncJobRunResult> {
+		const scope = this.#recordScope(record);
+		const handoffPrompt = `${message}\n\n[Handoff from previous worker session ${record.id} (${error.fromStrategy} -> ${error.toStrategy}); its transcript remains at history://${record.id}. Continue the same workstream with the updated tools.]`;
+		const outcome = await this.#withTerminationLock(scope, () =>
+			this.#spawnLocked(
+				session,
+				scope,
+				{ prompt: handoffPrompt },
+				{
+					...(record.flowTaskId ? { flowTaskId: record.flowTaskId } : {}),
+					...(record.role ? { role: record.role } : {}),
+				},
+			),
+		);
+		if (record.flowTaskId) {
+			const task = this.#scopeState(scope).flow.find(item => item.id === record.flowTaskId);
+			if (task) task.sessionId = outcome.id;
+		}
+		record.killed = true;
+		record.state = "dead";
+		record.lastActivity = firstLine(`handed off to ${outcome.id}`);
+		record.lastActivityAt = Date.now();
+		if (record.childSessionFile) {
+			record.terminalPersisted = await this.#appendTombstone(session, record, "unrecoverable");
+		}
+		const text = `[vibe:${record.id}] Worker profile changed (${error.fromStrategy} -> ${error.toStrategy}); handed off to new worker \`${outcome.id}\` (turn job \`${outcome.jobId}\`). Its result will deliver automatically.`;
+		return { text, agentOutputPublished: false };
 	}
 
 	/** Post-turn bookkeeping shared by success and failure paths: clear the in-flight turn, flush the queue. */
@@ -1531,6 +2969,10 @@ export class VibeSessionRegistry {
 			record.state = "dead";
 			return;
 		}
+		if (record.quiescing) {
+			record.state = "idle";
+			return;
+		}
 		// Only an idle/parked ref with this parent's exact child file is resumable.
 		const registered = this.#registeredAgent(record);
 		record.state = registered && (registered.status === "idle" || registered.status === "parked") ? "idle" : "dead";
@@ -1553,6 +2995,23 @@ export class VibeSessionRegistry {
 		}
 		if (record.queue.length === 0) return;
 		const nextMessage = record.queue.splice(0, record.queue.length).join("\n\n");
+		if (record.role === "explorer") {
+			const reason = this.#explorerRotationReason(record);
+			if (reason) {
+				try {
+					const scope = this.#recordScope(record);
+					await this.#withTerminationLock(scope, () =>
+						this.#rotateExplorer(session, scope, record, nextMessage, reason),
+					);
+					return;
+				} catch (error) {
+					logger.warn("vibe: failed to rotate explorer at turn boundary; continuing same session", {
+						id: record.id,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				}
+			}
+		}
 		try {
 			this.#registerTurnJob(session, manager, record, nextMessage, { first: false });
 		} catch (error) {
@@ -1563,6 +3022,59 @@ export class VibeSessionRegistry {
 				error: error instanceof Error ? error.message : String(error),
 			});
 		}
+	}
+
+	#recordTurnMetrics(record: VibeRecord, turn: VibeTurn, result?: SingleResult): void {
+		const state = this.#scopeState(this.#recordScope(record));
+		state.workerTurns += 1;
+		state.workerToolCalls += turn.toolCount;
+		if (!result) return;
+		if (Number.isFinite(result.requests)) {
+			state.usage.modelCalls = (state.usage.modelCalls ?? 0) + result.requests;
+		}
+		const usage = result.usage;
+		if (usage && !usage.tokensMissing) {
+			state.usage.inputTokens = (state.usage.inputTokens ?? 0) + usage.input;
+			state.usage.outputTokens = (state.usage.outputTokens ?? 0) + usage.output;
+			state.usage.cacheReadTokens = (state.usage.cacheReadTokens ?? 0) + usage.cacheRead;
+			state.usage.cacheWriteTokens = (state.usage.cacheWriteTokens ?? 0) + usage.cacheWrite;
+			state.usage.costUsd = (state.usage.costUsd ?? 0) + (usage.cost?.total ?? 0);
+		}
+	}
+
+	async #settleFlowTask(
+		session: ToolSession,
+		record: VibeRecord,
+		failed: boolean,
+		output: string,
+		reason: string,
+	): Promise<void> {
+		if (!record.flowTaskId) return;
+		const scope = this.#recordScope(record);
+		const state = this.#scopeState(scope);
+		const task = state.flow.find(item => item.id === record.flowTaskId);
+		if (!task) return;
+		task.updatedAt = Date.now();
+		task.sessionId ??= record.id;
+		if (failed) {
+			const failure = reason || "task worker failed";
+			task.state = "failed";
+			task.failure = failure;
+			this.#propagateFlowFailure(state, task.id, failure);
+			return;
+		}
+		task.state = "done";
+		task.result = output.length > 4000 ? `${output.slice(0, 4000)}…` : output;
+		await this.#startReadyFlowTasks(session, scope);
+	}
+
+	async #handleTurnFailure(session: ToolSession, record: VibeRecord, reason: string): Promise<void> {
+		const scope = this.#recordScope(record);
+		const state = this.#scopeState(scope);
+		state.workerTurns += 1;
+		state.workerFailures += 1;
+		if (record.turn) state.workerToolCalls += record.turn.toolCount;
+		await this.#settleFlowTask(session, record, true, "", reason);
 	}
 
 	/** Format a settled turn into the self-delivering result text (activity trace + response). */
@@ -1576,45 +3088,111 @@ export class VibeSessionRegistry {
 		result: SingleResult,
 		signal: AbortSignal,
 	): Promise<AsyncJobRunResult> {
-		await this.#finishTurn(session, manager, record, settledJobId, signal);
+		const scope = this.#recordScope(record);
+		const scopeState = this.#scopeState(scope);
 		const failed = result.exitCode !== 0 || result.aborted === true;
 		const status = result.aborted ? "aborted" : failed ? "failed" : "completed";
+		const explicitBlocked = !failed && hasExplicitVibeEscalation(result.output);
+		const escalated = failed || explicitBlocked;
+		let archivedReport: DirectorReport | undefined;
+		if (record.role !== undefined && !escalated) {
+			try {
+				const report = scopeState.reports.record(record.id, turnIndex, record.role, result.output);
+				const isNew = this.#rememberReportMeta(scopeState, report);
+				archivedReport = report;
+				if (isNew) {
+					try {
+						const persisted = await this.#appendLifecycleEvent(
+							session,
+							{
+								...this.#eventBase(record),
+								action: "report",
+								report: {
+									id: report.id,
+									workerId: report.workerId,
+									turn: report.turn,
+									role: report.role,
+									output: report.output,
+									preview: report.preview,
+								},
+							},
+							record.parentSessionFile,
+						);
+						if (!persisted && record.parentSessionFile) {
+							logger.warn("vibe: failed to persist director report", {
+								id: record.id,
+								reportId: report.id,
+							});
+						}
+					} catch (error) {
+						logger.warn("vibe: failed to persist director report", {
+							id: record.id,
+							reportId: report.id,
+							error: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
+			} catch (error) {
+				logger.warn("vibe: failed to archive director report", {
+					id: record.id,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+		await this.#finishTurn(session, manager, record, settledJobId, signal);
+		this.#recordTurnMetrics(record, turn, result);
+		if (!record.killed) scopeState.directorWakeups += 1;
+		if (escalated) scopeState.workerFailures += 1;
 		record.lastActivity = firstLine(
 			failed
 				? `turn ${turnIndex} ${status}: ${result.abortReason ?? result.error ?? ""}`
 				: (result.lastIntent ?? result.output),
 		);
 
-		const traceLines = turn.trace.map(entry =>
-			firstLine(`${entry.tool}${entry.args ? `(${entry.args})` : ""}`, TRACE_LINE_MAX),
-		);
-		const traceOverflow = Math.max(0, turn.toolCount - turn.trace.length);
+		let traceLines: string[] | undefined;
+		let traceOverflow: number | undefined;
+		if (escalated) {
+			traceLines = turn.trace.map(entry =>
+				firstLine(`${entry.tool}${entry.args ? `(${entry.args})` : ""}`, TRACE_LINE_MAX),
+			);
+			const overflow = Math.max(0, turn.toolCount - turn.trace.length);
+			traceOverflow = overflow > 0 ? overflow : undefined;
+		}
 		let response = result.output.trim() || "(no output)";
 		let responseTruncated = false;
-		if (response.length > RESPONSE_PREVIEW_MAX) {
+		if (archivedReport) {
+			// The archived preview already carries the fixed Report id, role, worker,
+			// turn, and vibe_report read hint; never repeat the full report text here.
+			response = archivedReport.preview;
+		} else if (response.length > RESPONSE_PREVIEW_MAX) {
 			const slice = response.slice(0, RESPONSE_PREVIEW_MAX);
 			const lastNewline = slice.lastIndexOf("\n");
 			response = lastNewline > 0 ? slice.slice(0, lastNewline) : slice;
 			responseTruncated = true;
 		}
+		const published = result.outputPath !== undefined;
+		const errorText = failed ? (result.abortReason ?? result.error ?? result.stderr ?? "") : "";
+		await this.#settleFlowTask(
+			session,
+			record,
+			failed || explicitBlocked,
+			result.output,
+			errorText || (explicitBlocked ? "worker escalated BLOCKED/NEEDS_DECISION" : ""),
+		);
 		let text: string;
 		try {
 			text = prompt
 				.render(vibeTurnResultTemplate, {
 					id: record.id,
-					cli: record.cli,
 					turn: turnIndex,
 					status,
-					duration: formatDuration(result.durationMs),
-					requests: result.requests,
-					toolCount: turn.toolCount,
-					model: result.resolvedModel ?? record.resolvedModel ?? "",
-					trace: traceLines,
-					traceOverflow: traceOverflow > 0 ? traceOverflow : undefined,
 					response,
 					responseTruncated,
-					error: failed ? (result.abortReason ?? result.error ?? result.stderr ?? "") : "",
+					escalated,
+					published,
+					error: errorText,
 					alive: record.state !== "dead",
+					...(escalated ? { trace: traceLines, traceOverflow } : {}),
 				})
 				.trim();
 		} catch (error) {
@@ -1624,22 +3202,31 @@ export class VibeSessionRegistry {
 				id: record.id,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			text = [
-				`[vibe:${record.id} cli=${record.cli} turn=${turnIndex} status=${status}]`,
-				`Activity (${turn.toolCount} tool calls, ${result.requests} requests):`,
-				...traceLines.map(line => `- ${line}`),
-				"",
-				"Response:",
-				response,
-			].join("\n");
+			const lines = [`[vibe:${record.id} turn=${turnIndex} status=${status}]`];
+			if (traceLines) {
+				lines.push(
+					`Activity (${turn.toolCount} tool calls, ${result.requests} requests):`,
+					...traceLines.map(line => `- ${line}`),
+				);
+				if (traceOverflow) lines.push(`- … ${traceOverflow} earlier tool call(s) not shown`);
+			}
+			lines.push("", "Response:", response);
+			if (failed && errorText) lines.push("", "Error:", errorText);
+			text = lines.join("\n");
 		}
 		if (failed) throw new VibeTurnError(text);
 		// A vibe turn job's id is never the agent id, so the delivery names the
 		// agent's handles. A follow-up turn that ends in prose writes no
 		// `<id>.md`, leaving an earlier turn's output under `agent://<id>`.
-		return { text, agentOutputPublished: result.outputPath !== undefined };
+		return {
+			text,
+			agentOutputPublished: published,
+			...(explicitBlocked ? { expediteDelivery: true } : {}),
+		};
 	}
 }
+
+registerVibeStrategyLookup(scope => VibeSessionRegistry.global().lookupStrategyState(scope));
 
 /**
  * Aggregate tok/s across every live vibe worker session owned by `ownerId`.

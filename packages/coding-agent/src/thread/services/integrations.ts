@@ -142,6 +142,13 @@ export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOpti
 	const extensionRoots = options.extensionRoots;
 	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());
 	if (options.customTools) bridged.customTools = options.customTools.map(tool => toWorkerCustomTool(tool));
+	const vibeWorker = options.vibeWorker;
+	if (vibeWorker?.tools) {
+		bridged.vibeWorker = {
+			...vibeWorker,
+			tools: vibeWorker.tools.map(tool => toWorkerCustomTool(tool)),
+		};
+	}
 	if (options.parentTelemetry) bridged.parentTelemetry = toWorkerTelemetryConfig(options.parentTelemetry);
 	return bridged;
 }

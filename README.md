@@ -347,12 +347,12 @@ They trigger only in prose, not inside code spans, fenced code blocks, XML/HTML 
 
 Slash commands shift how a whole session runs:
 
-- `/vibe` — enter [Vibe mode](docs/vibe-mode.md): act as a director driving persistent `fast`/`good` worker sessions with a `read`-only toolset.
+- `/vibe` — enter [Vibe mode](docs/vibe-mode.md): act as a director driving persistent worker sessions with a `read`-only toolset. Choose a strategy with `/vibe-<strategy> [--plan] [prompt]` (`director`, `swarm`, `flow`), inspect with `/vibe-status`, check `/vibe-stats`, or run fresh strictly read-only comparisons with `/vibe-compare`; `--plan` or `/plan` on a strategy requires native approval before code changes.
 - `/fresh` — reset the provider stream state (stale prompt cache, wedged stream) without changing the local transcript. See [Session operations](docs/session-operations-export-share-fork-resume.md#fresh).
 
 ## Sixty-plus providers, a thousand models, _one /model away_.
 
-Nine roles route work by intent. `default` for normal turns. `smol` for cheap subagent fan-out. `slow` for deep reasoning. `plan` for plan mode. `commit` for changelogs. Plus `vision`, `task`, `advisor`, and `tiny` for their namesakes. Override at launch with `--smol`, `--slow`, or `--plan`; cycle through the configured models for the active role with `Ctrl+P`. Swap the active model mid-session with the `/model` slash command.
+Ten roles route work by intent. `default` for normal turns. `smol` for cheap subagent fan-out. `slow` for deep reasoning. `plan` for plan mode. `commit` for changelogs. `vibe` for the Vibe director. Plus `vision`, `task`, `advisor`, and `tiny` for their namesakes. Override at launch with `--smol`, `--slow`, or `--plan`; cycle through the configured models for the active role with `Ctrl+P`. Swap the active model mid-session with the `/model` slash command.
 
 Auth tags below: `oauth` signs in with your provider account, `plan` routes through a coding-plan subscription, `local` runs against a local server with the key optional.
 

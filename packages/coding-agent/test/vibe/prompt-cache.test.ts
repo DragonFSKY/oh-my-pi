@@ -24,7 +24,7 @@ afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 });
 
-it("shares Vibe sibling cache routing by worker type while keeping conversations separate", async () => {
+it("shares Vibe sibling cache routing while keeping conversations separate", async () => {
 	using directory = TempDir.createSync("omp-vibe-cache-");
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
 	// Task workers classify each turn's difficulty through the judge role, whose native backends
@@ -39,7 +39,7 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 	});
 	await modelRegistry.refreshProvider("muse-code", "online");
 	const settings = Settings.isolated({
-		modelRoles: { default: `muse-code/${modelId}`, task: `muse-code/${modelId}`, smol: `muse-code/${modelId}` },
+		modelRoles: { default: `muse-code/${modelId}`, task: `muse-code/${modelId}` },
 		"task.structured": true,
 		"task.enableLsp": false,
 		"marketplace.autoUpdate": "off",
@@ -88,12 +88,8 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 	);
 	try {
 		const registry = VibeSessionRegistry.global();
-		for (const [name, cli] of [
-			["GoodA", "good"],
-			["GoodB", "good"],
-			["FastA", "fast"],
-		] as const) {
-			const spawned = await registry.spawn(parent, { name, cli, prompt: "Review the supplied code." });
+		for (const name of ["WorkerA", "WorkerB", "WorkerC"]) {
+			const spawned = await registry.spawn(parent, { name, prompt: "Review the supplied code." });
 			const job = manager.getJob(spawned.jobId);
 			if (!job) throw new Error(`Missing Vibe job ${spawned.jobId}`);
 			await job.promise;
@@ -102,7 +98,7 @@ it("shares Vibe sibling cache routing by worker type while keeping conversations
 		expect(requests.map(request => request.key)).toEqual([
 			"parent-cache-lineage:task",
 			"parent-cache-lineage:task",
-			"parent-cache-lineage:sonic",
+			"parent-cache-lineage:task",
 		]);
 		expect(new Set(requests.map(request => request.sessionId)).size).toBe(3);
 	} finally {

@@ -31,7 +31,7 @@ import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { isMainThread, type ThreadId } from "./identity";
 import type { WorkerThreadLink } from "./protocol";
 import { RemoteAgentSession } from "./remote-agent-session";
-import { bridgeIntegrationOptions } from "./services/integrations";
+import { bridgeIntegrationOptions, toWorkerCustomTool } from "./services/integrations";
 import { existingSubagentWorkerPool, type SubagentWorker, type SubagentWorkerPool } from "./subagent-worker";
 
 /** This worker's link to main, once the executor thread service installed it. */
@@ -193,11 +193,21 @@ export async function runFollowUpTurnOnHome(
 	const worker = existingSubagentWorkerPool()?.forThread(session.home);
 	if (!worker?.alive) return lostRunResult(followUpRun(options), workerGone(worker, session.home), startTime);
 	// A running turn occupies its worker for placement like a fresh run.
+	const vibeWorker = options.vibeWorker;
+	const bridgedOptions = vibeWorker?.tools
+		? {
+				...options,
+				vibeWorker: {
+					...vibeWorker,
+					tools: vibeWorker.tools.map(tool => toWorkerCustomTool(tool)),
+				},
+			}
+		: options;
 	const endRun = worker.beginRun();
 	try {
 		return await callOnWorker(
 			worker,
-			() => worker.link.call("runFollowUpTurn", options),
+			() => worker.link.call("runFollowUpTurn", bridgedOptions),
 			error => lostRunResult(followUpRun(options), error, startTime),
 		);
 	} finally {

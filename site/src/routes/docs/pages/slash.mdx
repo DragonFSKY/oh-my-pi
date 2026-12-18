@@ -100,7 +100,7 @@ See [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Prov
 
 | Command | What it does |
 |---|---|
-| `/plan [prompt]` | Toggle plan mode: omp plans and waits for approval before changing anything. |
+| `/plan [prompt]` | Toggle plan mode: omp plans and waits for approval before changing anything. Inside Vibe mode, `/plan` plans first and requires native approval before code changes. |
 | `/plan-review` | Reopen the review for the latest plan. Plan mode only. |
 | `/goal [objective]` | Toggle goal mode: omp keeps working toward one objective. |
 | `/goal set <objective>` | Set or replace the goal. |
@@ -114,9 +114,15 @@ See [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Prov
 | `/prewalk restart [from] [into]` | Go back to the planning model and arm the switch again. |
 | `/prewalk off` | Cancel the pending switch. |
 | `/vibe [prompt]` | Toggle vibe mode: the session directs persistent worker sessions. |
+| `/vibe-<strategy> [--plan] [prompt]` | Enter Vibe mode with a strategy: `director`, `swarm`, or `flow`. `--plan` plans first and requires native approval before code changes. |
+| `/vibe-status` | Show the current Vibe status snapshot. |
+| `/vibe-stats` | Show Vibe statistics. |
+| `/vibe-compare director,swarm,flow --plan <prompt>` | Run fresh, strictly read-only comparisons of named strategies on one prompt. `--plan` never creates an approval-to-write path, and results may consume model usage per strategy. |
 | `/advisor [on\|off\|status]` | Toggle the advisor, a second model that reviews each turn. |
 | `/advisor configure` | Open the advisor configuration editor. |
 | `/advisor dump [raw]` | Copy the advisor's transcript to the clipboard. |
+
+Strategies: `director` gives the director control of work, owners, decisions, and verification; `swarm` adds directed public worker messages to named peers only (no broadcasts) with bounded wake-ups; `flow` runs a dependency DAG and blocks dependents on failure.
 
 See [Plan mode](/docs/plan), [Goals & loops](/docs/goal), [Prewalk](/docs/prewalk), [Vibe mode](/docs/vibe), and [Advisor](/docs/advisor).
 

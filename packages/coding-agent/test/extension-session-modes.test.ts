@@ -74,6 +74,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				"goal.enabled": true,
 				"goal.continuationModes": [],
 				"compaction.enabled": false,
+				modelRoles: { vibe: "openai/gpt-4o-mini" },
 				...settings,
 			}),
 			...bareSessionOptions(),

@@ -57,7 +57,10 @@ test("a finished vibe_wait wall straddling scrollback does not rewrite it as the
 	settle(card);
 	term.render();
 	const history = term.history();
-	expect(history.some(row => Bun.stripANSI(row).includes("Worker0"))).toBe(true);
+	const painted = history.map(row => Bun.stripANSI(row)).join("\n");
+	expect(painted).toContain("Worker0");
+	expect(painted).toContain("Worker");
+	expect(painted).not.toMatch(/\bfast\b/);
 	for (let tick = 0; tick < 20; tick++) term.tick(80);
 	// A replay starts the driver's history over (a new array); appends keep it.
 	expect(term.history()).toBe(history);

@@ -102,6 +102,7 @@ import type { TrackSegment } from "./view-model/chrome/segment-track";
 import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
+import type { VibeStrategy } from "../vibe/strategy";
 
 export type CompactionQueuedMessage = {
 	text: string;
@@ -1236,7 +1237,12 @@ export interface InteractiveModeContext {
 	handleVibeModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,
+		strategy?: VibeStrategy,
+		plan?: boolean,
 	): Promise<boolean>;
+	handleVibeStatsCommand(): Promise<void>;
+	handleVibeStatusCommand(): Promise<void>;
+	handleVibeCompareCommand(args: string): Promise<void>;
 	handlePreciseModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">,

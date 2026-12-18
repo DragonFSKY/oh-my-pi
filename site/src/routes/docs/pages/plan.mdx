@@ -42,6 +42,8 @@ Your approval choice controls how much planning context carries into implementat
 
 Approval begins implementation immediately. If the session does not yet have a name, omp names it from the plan title; a name you set yourself is preserved.
 
+In [Vibe mode](/docs/vibe), `/plan` — or `--plan` on `/vibe-<strategy> [--plan] [prompt]` — plans first and uses the same native approval before any code changes. `/vibe-compare` is distinct: it always runs in fresh, strictly read-only mode with no approval-to-write path.
+
 ### Choose the implementation model
 
 When at least two configured role models are available, Plan Review displays a **continue with** model selector (starting on `default`). Press `Left`/`Right` while actions are focused—or click the model menu in Tern—to pick which role executes the plan. If only one role resolves, the selector is hidden and omp restores the model that was active before plan mode.
@@ -83,7 +85,7 @@ Keep the database schema, but revise the rollout so old and new workers can run 
 2. While paused, run `/plan <follow-up>` to re-enter plan mode and submit that follow-up immediately.
 3. While paused, run bare `/plan` once more to turn plan mode completely off and clear the paused state.
 
-Plan mode cannot run at the same time as [Goal mode](/docs/goal) or [Vibe mode](/docs/vibe). Exit the active or paused mode before switching.
+Standalone Plan mode cannot run at the same time as [Goal mode](/docs/goal) or [Vibe mode](/docs/vibe); exit the active or paused mode before switching. Inside [Vibe mode](/docs/vibe), `/plan` or a strategy's `--plan` requests planning with native approval before code changes; `/vibe-compare` remains strictly read-only.
 
 ## Configure the planner and autosave
 

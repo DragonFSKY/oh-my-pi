@@ -55,6 +55,16 @@ const CONSUMED_RESULT_EVICTION_MS = 30_000;
 export function defaultWaveHoldMs(runMs: number): number {
 	return Math.min(60_000, Math.max(5_000, Math.round(runMs / 4)));
 }
+/** Prefix of a strict delivery group: settle-only batching with no hold timer (see {@link AsyncJob.deliveryGroup}). */
+export const STRICT_DELIVERY_GROUP_PREFIX = "strict:";
+
+function isStrictDeliveryGroup(group: string | undefined): boolean {
+	return group !== undefined && group.startsWith(STRICT_DELIVERY_GROUP_PREFIX);
+}
+
+function strictGroupKey(ownerId: string | undefined, group: string): string {
+	return `${ownerId ?? ""}\0${group}`;
+}
 /** Evicted job ids remembered for {@link AsyncJobManager.getEvictedJob}; the oldest go first. */
 const EVICTED_JOB_LIMIT = 256;
 /**
@@ -101,6 +111,8 @@ export interface AsyncJobRunResult {
 	structured?: StructuredSubagentOutput;
 	/** See {@link AsyncJob.agentOutputPublished}. */
 	agentOutputPublished?: boolean;
+	/** Deliver this settled result now instead of holding it with a strict delivery group (see {@link AsyncJob.deliveryGroup}). */
+	expediteDelivery?: boolean;
 }
 
 /**
@@ -520,6 +532,8 @@ export interface AsyncJobManagerApi {
 	): string;
 	/** Cancel one running job; a filter whose owner does not match reads as not-found. */
 	cancel(id: string, filter?: AsyncJobFilter): boolean;
+	/** Close a strict delivery group's registration period so normal members can release once all have settled. */
+	sealDeliveryGroup(ownerId: string | undefined, deliveryGroup: string): void;
 	getJob(id: string): AsyncJob | undefined;
 	/** Running background jobs; foreground-backed jobs stay hidden until promoted. */
 	getRunningJobs(filter?: AsyncJobFilter): AsyncJob[];
@@ -656,6 +670,10 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	readonly #waveHoldMs: (runMs: number) => number;
 	/** Release timer of each wave holding pushes, keyed by owner and wave key. */
 	readonly #waveTimers = new Map<string, NodeJS.Timeout>();
+	/** Settled strict-group members whose push waits for their siblings with no timer. */
+	readonly #strictHeldJobs = new Set<string>();
+	/** Strict groups still accepting members during their spawn turn. */
+	readonly #openStrictGroups = new Set<string>();
 	#deliveryLoop: Promise<void> | undefined;
 	#deliveryQueueChanged = Promise.withResolvers<void>();
 	#disposed = false;
@@ -878,8 +896,12 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		};
 		this.#jobs.set(id, job);
 		this.#evicted.delete(id);
+		if (job.deliveryGroup && isStrictDeliveryGroup(job.deliveryGroup)) {
+			this.#openStrictGroups.add(strictGroupKey(job.ownerId, job.deliveryGroup));
+		}
 		if (options?.onRetire) this.#retire.set(id, options.onRetire);
 		job.promise = (async () => {
+			let expediteStrict = false;
 			try {
 				const outcome = await run({
 					jobId: id,
@@ -907,6 +929,14 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					this.#recordAgentReply(job);
 					if (job.quietEligible && job.endTime - startTime <= QUIET_SUCCESS_MS) job.quiet = true;
 					else if (!job.deliveryGroup) this.#enqueueDelivery(id, text);
+					if (
+						typeof outcome !== "string" &&
+						outcome.expediteDelivery === true &&
+						job.deliveryGroup &&
+						isStrictDeliveryGroup(job.deliveryGroup)
+					) {
+						expediteStrict = true;
+					}
 				}
 			} catch (error) {
 				if (this.#jobs.get(id) !== job) return;
@@ -918,10 +948,18 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 					job.status = "failed";
 					this.#recordAgentReply(job);
 					if (!job.deliveryGroup) this.#enqueueDelivery(id, errorText);
+					else if (isStrictDeliveryGroup(job.deliveryGroup)) expediteStrict = true;
 				}
 			}
 			// A cancelled job released its wave when it was cancelled.
-			if (job.deliveryGroup && job.status !== "cancelled") this.#holdWaveMember(job);
+			if (job.deliveryGroup && job.status !== "cancelled") {
+				if (isStrictDeliveryGroup(job.deliveryGroup)) {
+					if (expediteStrict) this.#expediteStrictMember(job);
+					else this.#holdStrictWaveMember(job);
+				} else {
+					this.#holdWaveMember(job);
+				}
+			}
 			if (job.origin === "shellChild" && job.status === "cancelled") {
 				this.#enqueueDelivery(id, job.errorText ?? job.resultText ?? "cancelled");
 			}
@@ -1037,8 +1075,19 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		job.status = "cancelled";
 		job.abortController.abort();
 		this.#notifyJobsChanged(id);
-		if (job.deliveryGroup && !this.#waveOpen(job)) this.#releaseWave(job);
+		if (this.#shouldReleaseGroupOnCancel(job)) this.#releaseWave(job);
 		return true;
+	}
+
+	sealDeliveryGroup(ownerId: string | undefined, deliveryGroup: string): void {
+		if (!this.#openStrictGroups.delete(strictGroupKey(ownerId, deliveryGroup))) return;
+		let representative: AsyncJob | undefined;
+		for (const job of this.#jobs.values()) {
+			if (job.ownerId !== ownerId || job.deliveryGroup !== deliveryGroup) continue;
+			if (job.status === "running") return;
+			representative ??= job;
+		}
+		if (representative) this.#releaseWave(representative, false);
 	}
 
 	getJob(id: string): AsyncJob | undefined {
@@ -1274,7 +1323,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			job.status = "cancelled";
 			job.abortController.abort(reason);
 			this.#notifyJobsChanged(job.id);
-			if (job.deliveryGroup && !this.#waveOpen(job)) this.#releaseWave(job);
+			if (this.#shouldReleaseGroupOnCancel(job)) this.#releaseWave(job);
 		}
 	}
 
@@ -1479,6 +1528,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#consumedJobResults.clear();
 		this.#releasedForegroundJobs.clear();
 		this.#usedAutoIds.clear();
+		this.#openStrictGroups.clear();
+		this.#strictHeldJobs.clear();
 		this.#deliverySinks.clear();
 		this.#notifySinks.clear();
 		this.widgets?.dispose();
@@ -1673,6 +1724,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	#evictJob(jobId: string, reason?: EvictedJob["reason"]): boolean {
 		clearTimeout(this.#evictionTimers.get(jobId));
 		this.#evictionTimers.delete(jobId);
+		this.#strictHeldJobs.delete(jobId);
 		this.#suppressedDeliveries.delete(jobId);
 		this.#supersededDeliveries.delete(jobId);
 		this.#watchedJobs.delete(jobId);
@@ -1898,6 +1950,43 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		this.#waveTimers.set(key, timer);
 	}
 
+	#strictGroupOpen(job: AsyncJob): boolean {
+		return (
+			job.deliveryGroup !== undefined &&
+			isStrictDeliveryGroup(job.deliveryGroup) &&
+			this.#openStrictGroups.has(strictGroupKey(job.ownerId, job.deliveryGroup))
+		);
+	}
+
+	#shouldReleaseGroupOnCancel(job: AsyncJob): boolean {
+		if (!job.deliveryGroup) return false;
+		if (this.#strictGroupOpen(job)) return false;
+		return !this.#waveOpen(job);
+	}
+
+	/** Hold a strict-group member with no timer until its group seals and every sibling settles or cancels. */
+	#holdStrictWaveMember(settled: AsyncJob): void {
+		this.#strictHeldJobs.add(settled.id);
+		if (this.#waveOpen(settled) || this.#strictGroupOpen(settled)) {
+			this.#notifyJobsChanged(settled.id);
+			return;
+		}
+		this.#releaseWave(settled);
+	}
+
+	/**
+	 * Deliver a strict-group member requiring a decision (failed or explicitly escalated) now, isolated from its
+	 * wave so the owner's batch delivery cannot swallow held siblings with it; if it was the last running member,
+	 * release those held siblings too.
+	 */
+	#expediteStrictMember(settled: AsyncJob): void {
+		this.#strictHeldJobs.delete(settled.id);
+		if (!this.#strictGroupOpen(settled) && !this.#waveOpen(settled)) this.#releaseWave(settled);
+		settled.deliveryGroup = undefined;
+		const text = settled.status === "failed" ? (settled.errorText ?? "") : (settled.resultText ?? "");
+		this.#enqueueDelivery(settled.id, text);
+	}
+
 	/** Jobs sharing `job`'s owner and wave key, in registration order. */
 	*#waveMembers(job: AsyncJob): Generator<AsyncJob> {
 		for (const member of this.#jobs.values()) {
@@ -1914,7 +2003,8 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		clearTimeout(this.#waveTimers.get(key));
 		this.#waveTimers.delete(key);
 		for (const member of this.#waveMembers(settled)) {
-			if (member.waveHeldUntil === undefined) continue;
+			const strictHeld = this.#strictHeldJobs.delete(member.id);
+			if (member.waveHeldUntil === undefined && !strictHeld) continue;
 			member.waveHeldUntil = undefined;
 			this.#notifyJobsChanged(member.id);
 			const consumed = this.#consumedJobResults.has(member.id);
@@ -1938,7 +2028,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		}
 		const job = this.#jobs.get(jobId);
 		// A held wave push goes out with the rest of its batch (see #releaseWave).
-		if (job?.waveHeldUntil !== undefined) return;
+		if (job?.waveHeldUntil !== undefined || this.#strictHeldJobs.has(jobId)) return;
 		this.#queueDelivery({
 			jobId,
 			text,
@@ -2115,7 +2205,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 	 */
 	#waveRowOwed(row: AsyncJob): boolean {
 		if (row.deliveryGroup === undefined) return false;
-		if (row.waveHeldUntil !== undefined) return true;
+		if (row.waveHeldUntil !== undefined || this.#strictHeldJobs.has(row.id)) return true;
 		if (this.#consumedJobResults.has(row.id)) return false;
 		return (
 			this.#deliveries.some(delivery => delivery.jobId === row.id && delivery.attempt === 0) ||

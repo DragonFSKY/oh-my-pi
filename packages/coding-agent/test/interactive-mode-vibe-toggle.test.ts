@@ -71,7 +71,13 @@ describe("InteractiveMode vibe mode toggle", () => {
 				return streamFn(...args);
 			},
 		},
-		session: () => toolConfig(["read", "todo"]),
+		setup: ({ authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+		},
+		session: () => ({
+			...toolConfig(["read", "todo"]),
+			settings: Settings.isolated({ modelRoles: { vibe: "anthropic/claude-sonnet-4-5" } }),
+		}),
 	});
 
 	beforeEach(() => {
@@ -91,7 +97,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		const session = new AgentSession({
 			agent: new Agent({ initialState: { model: h.model, systemPrompt: ["Test"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.create(h.dir, h.dir),
-			settings: Settings.isolated(),
+			settings: Settings.isolated({ modelRoles: { vibe: "anthropic/claude-sonnet-4-5" } }),
 			modelRegistry: h.modelRegistry,
 			...toolConfig(tools, builtIns),
 		});

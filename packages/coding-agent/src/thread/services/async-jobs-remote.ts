@@ -283,6 +283,7 @@ export class RemoteAsyncJobManager
 		hasPendingDeliveries: "callSync",
 		watchJobs: "callSync",
 		unwatchJobs: "callSync",
+		sealDeliveryGroup: "callSync",
 		acknowledgeDeliveries: "callSync",
 		consumeJobResults: "callSync",
 		isJobResultConsumed: "callSync",

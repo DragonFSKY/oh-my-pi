@@ -72,6 +72,9 @@ function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
 
 /** Create or operate a process-local pool of keep-alive subagents. */
 export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridgeOptions): Promise<EvalWorkpoolResult> {
+	if (options.session.vibeWorkerGuard) {
+		throw new ToolError("Nested ordinary subagents are unavailable to Vibe strategy workers.");
+	}
 	const record = requireRecord(args);
 	const op = record.op;
 	if (typeof op !== "string") throw new ToolError("workpool() requires an op");

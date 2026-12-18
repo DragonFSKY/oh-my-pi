@@ -286,6 +286,7 @@ import titleCardPrompt from "../prompts/system/title-card.md" with { type: "text
 import titleForkPrompt from "../prompts/system/title-fork.md" with { type: "text" };
 import skillfulNoticePrompt from "../prompts/system/skillful-notice.md" with { type: "text" };
 import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { type: "text" };
+import vibePlanModePrompt from "../prompts/system/vibe-plan-mode.md" with { type: "text" };
 import { obfuscateProviderContext, obfuscateToolArguments } from "../secrets/message-transform";
 import { obfuscateProviderError, obfuscateProviderStream, obfuscateRawSseEvent } from "../secrets/provider-stream";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -298,6 +299,7 @@ import {
 	AgentRegistry,
 	type AgentRegistryApi,
 	agentTranscriptStorage,
+	MAIN_AGENT_ID,
 } from "../registry/agent-registry";
 import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
@@ -371,6 +373,7 @@ import {
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
 import type { PreciseModeState } from "../precise/state";
+import { vibeDirectorStrategyInstructions } from "../vibe/strategy-prompt";
 import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
@@ -2710,6 +2713,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
 			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
+			if (entry.data?.planApprovalRevoked === true) break;
 			if (typeof entry.data?.approvedPlanFilePath === "string") {
 				this.#planReferencePath = entry.data.approvedPlanFilePath;
 				this.#planReferenceApproved = true;
@@ -10716,6 +10720,27 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #buildPlanModeMessage(): Promise<CustomMessage | null> {
 		const state = this.#planModeState;
 		if (!state?.enabled) return null;
+		if (this.#vibeModeState?.enabled && state.planFileOnly) {
+			const planPathOptions = {
+				localProtocolOptions: this.#localProtocolOptions(),
+				cwd: this.sessionManager.getCwd(),
+			};
+			const planExists = fs.existsSync(resolvePlanFilePath(state.planFilePath, planPathOptions));
+			const content = prompt.render(vibePlanModePrompt, {
+				planFilePath: state.planFilePath,
+				planExists,
+				reentry: state.reentry ?? false,
+				todoAvailable: this.getActiveToolNames().includes("todo"),
+			});
+			return {
+				role: "custom",
+				customType: PLAN_MODE_CONTEXT_MESSAGE_TYPE,
+				content,
+				display: false,
+				attribution: "agent",
+				timestamp: Date.now(),
+			};
+		}
 		const sessionPlanUrl = "local://PLAN.md";
 		const planPathOptions = { localProtocolOptions: this.#localProtocolOptions(), cwd: this.sessionManager.getCwd() };
 		const resolvedPlanPath = resolvePlanFilePath(state.planFilePath, planPathOptions);
@@ -10778,6 +10803,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			customType: VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 			content: prompt.render(vibeModeActivePrompt, {
 				todoAvailable: this.getActiveToolNames().includes("todo"),
+				strategyInstructions: vibeDirectorStrategyInstructions({
+					ownerId: this.getAgentId() ?? MAIN_AGENT_ID,
+					sessionId: this.sessionManager.getSessionId(),
+					sessionFile: this.sessionManager.getSessionFile() ?? null,
+				}),
 			}),
 			display: false,
 			attribution: "agent",
