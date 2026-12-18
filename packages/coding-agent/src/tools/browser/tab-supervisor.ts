@@ -180,8 +180,6 @@ export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle>
 	 * does, and goes with the page when omp closes it; a page left open in the user's browser keeps it until the sweep.
 	 */
 	uploadDir: string;
-	/** RelayOnly Vibe Explorer tab: downloads initiated by the page are denied. */
-	denyDownloads?: boolean;
 	/** In flight while a worker that exited on its own is replaced; runs wait for it before driving the tab. */
 	workerRecovery?: Promise<boolean>;
 	/** `Date.now()` of the last unexpected worker exit; a second one soon after closes the tab instead. */
@@ -736,11 +734,6 @@ async function acquireTabImpl(
 	if (existing) {
 		if (opts.relayOnlyOwnerId !== undefined) {
 			if (!isRelayOwnedTab(existing, opts.relayOnlyOwnerId)) throw relayOnlyTabOwnershipError(name, "reuse");
-			if (existing.backend === "worker" && existing.denyDownloads !== true) {
-				throw new ToolError(
-					`Tab ${JSON.stringify(name)} is not protected by the relayOnly download policy; close it and open a fresh tab.`,
-				);
-			}
 		}
 		claimTabName(existing, opts, "reuse");
 		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
@@ -1015,7 +1008,6 @@ async function acquireTabImpl(
 		lastActivityAt: Date.now(),
 		frozen: false,
 		uploadDir: initPayload.uploadDir,
-		denyDownloads: opts.relayOnlyOwnerId !== undefined,
 		insecure: opts.insecure,
 		connectionScoped,
 		openOptions: connectionScoped
@@ -2774,7 +2766,6 @@ async function buildInitPayload(browser: PuppeteerBrowserHandle, opts: AcquireTa
 		allowedDomains: opts.allowedDomains,
 		initScripts: opts.initScripts,
 		downloadsPath: opts.downloadsPath,
-		denyDownloads: opts.relayOnlyOwnerId !== undefined,
 		userAgent: opts.userAgent,
 		insecure: opts.insecure,
 		userDriven,
@@ -3146,7 +3137,6 @@ async function recycleTimedOutWorkerTab(
 		recover: opts.recover ?? true,
 		userDriven: tab.kindTag === "connected" || tab.kindTag === "relay",
 		relay: tab.kindTag === "relay",
-		denyDownloads: tab.denyDownloads === true,
 		frontTab: frontTabSource(tab.browser.kind),
 		openedInFront: tab.kindTag === "headless",
 		browserPid: tab.browser.pid,

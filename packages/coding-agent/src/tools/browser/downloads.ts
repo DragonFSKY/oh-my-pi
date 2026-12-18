@@ -55,8 +55,6 @@ export interface DownloadManagerOptions {
 	 * each, are the source of truth; Chrome saves where its settings say.
 	 */
 	relay: boolean;
-	/** Deny downloads initiated by a relay tab (the Vibe Explorer sandbox). */
-	denyDownloads?: boolean;
 	/** Tell the user `text` now; false when no call is running to carry it (the manager keeps it for the next). */
 	notice(text: string): boolean;
 }
@@ -108,7 +106,6 @@ export class DownloadManager {
 	readonly #defaultDirectory: string;
 	readonly #perTab: boolean;
 	readonly #relay: boolean;
-	readonly #denyDownloads: boolean;
 	readonly #notice: (text: string) => boolean;
 	#directory?: string;
 	#arming?: Promise<void>;
@@ -142,7 +139,6 @@ export class DownloadManager {
 		this.#defaultDirectory = path.join(os.tmpdir(), `omp-downloads-${targetId}`);
 		this.#perTab = options.perTab;
 		this.#relay = options.relay;
-		this.#denyDownloads = options.denyDownloads === true;
 		this.#notice = options.notice;
 	}
 
@@ -153,7 +149,6 @@ export class DownloadManager {
 	async start(directory?: string): Promise<void> {
 		this.#page.on("response", this.#onResponse);
 		if (this.#relay) {
-			if (this.#denyDownloads) await this.#denyRelayDownloads();
 			const connection = browserConnection(this.#browser);
 			this.#connection = connection;
 			connection.on("OMP.download", this.#onRelayDownload);
@@ -162,19 +157,6 @@ export class DownloadManager {
 			this.#rearm();
 		} else if (directory) {
 			await this.enable(directory);
-		}
-	}
-
-	/** Refuse downloads initiated by this relay tab; fail closed when the target cannot apply the policy. */
-	async #denyRelayDownloads(): Promise<void> {
-		const client = this.#page.mainFrame()?.client;
-		if (!client) throw new ToolError("Cannot block downloads for this relay tab: page CDP session unavailable");
-		try {
-			await client.send("Page.setDownloadBehavior", { behavior: "deny" });
-		} catch (error) {
-			throw new ToolError(
-				`Cannot block downloads for this relay tab: ${error instanceof Error ? error.message : String(error)}`,
-			);
 		}
 	}
 

@@ -119,8 +119,6 @@ interface WorkerInitCommon {
 	initScripts?: string[];
 	/** Absolute directory enabled for completed downloads. */
 	downloadsPath?: string;
-	/** Deny downloads initiated by this relay tab (`Page.setDownloadBehavior` deny). */
-	denyDownloads?: boolean;
 	/** Explicit tab user agent applied during worker initialization. */
 	userAgent?: string;
 	/** Ignore invalid HTTPS certificates for this page. */

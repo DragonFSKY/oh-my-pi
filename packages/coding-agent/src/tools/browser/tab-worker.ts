@@ -2370,7 +2370,6 @@ export class WorkerCore {
 			this.#downloads = new DownloadManager(this.#browser, this.#page, this.#targetId, {
 				perTab: !this.#userDriven,
 				relay: this.#relay,
-				denyDownloads: payload.denyDownloads === true,
 				notice: text => this.#notice(text),
 			});
 			await this.#downloads.start(payload.downloadsPath);

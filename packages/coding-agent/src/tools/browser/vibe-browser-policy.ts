@@ -77,7 +77,7 @@ function assertNoWorkspaceWriteOptions(method: string, args: readonly unknown[])
 
 function blockedMethodMessage(method: string): string {
 	if (BLOCKED_METHODS.has(method)) {
-		return `vibe_browser does not allow tab method "${method}". It blocks run, evaluate, uploadFile, downloads, cookies/storage/clipboard, init scripts, routing/emulation, recording/trace/profile, webmcp, HAR, and state helpers.`;
+		return `vibe_browser does not allow tab method "${method}". It blocks run, evaluate, uploadFile, download helpers, cookies/storage/clipboard, init scripts, routing/emulation, recording/trace/profile, webmcp, HAR, and state helpers.`;
 	}
 	return `vibe_browser does not allow tab method "${method}". Allowed tab methods: ${ALLOWED_TAB_METHODS}; handles via id/ref/frame.`;
 }

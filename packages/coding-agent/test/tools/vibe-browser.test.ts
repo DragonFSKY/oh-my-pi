@@ -19,7 +19,7 @@ import { VibeBrowserTool, vibeBrowserSchema } from "@oh-my-pi/pi-coding-agent/to
 import { DownloadManager } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
 import * as launch from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import * as registry from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
-import type { BrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
+import type { PuppeteerBrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import * as probe from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { emitScreenshot } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import * as supervisor from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -143,7 +143,7 @@ function fakeWorker(onRun?: (message: unknown) => void) {
 	};
 }
 
-function fakeRelayBrowserHandle(): BrowserHandle {
+function fakeRelayBrowserHandle(): PuppeteerBrowserHandle {
 	return {
 		key: "relay:http://127.0.0.1:1",
 		kind: { kind: "relay", cdpUrl: "http://127.0.0.1:1" },
@@ -151,7 +151,7 @@ function fakeRelayBrowserHandle(): BrowserHandle {
 		browser: { connected: false },
 		wsEndpoint: "ws://127.0.0.1:1/cdp",
 		stealth: { browserSession: null, override: null },
-	} as unknown as BrowserHandle;
+	} as unknown as PuppeteerBrowserHandle;
 }
 
 function textContent(result: { content: readonly { type: string; text?: string }[] }): string {
@@ -552,7 +552,6 @@ describe("vibe_browser workspace and download sandbox", () => {
 				fakeRelayTab(name, "vibe-explorer-owner", {
 					worker,
 					pending: new Map(),
-					denyDownloads: true,
 				}),
 			);
 			const tool = new VibeBrowserTool(session);
@@ -593,7 +592,7 @@ describe("vibe_browser workspace and download sandbox", () => {
 		).rejects.toThrow(/paths are not allowed in this sandboxed browser session/);
 	});
 
-	it("denies downloads initiated by a relayOnly relay tab through Page.setDownloadBehavior", async () => {
+	it("never sends global or browser-context download behavior settings for relay tabs", async () => {
 		const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
 		const page = {
 			mainFrame: () => ({
@@ -620,35 +619,11 @@ describe("vibe_browser workspace and download sandbox", () => {
 		const downloads = new DownloadManager(browser, page, "PAGEx.1", {
 			perTab: false,
 			relay: true,
-			denyDownloads: true,
 			notice: () => true,
 		});
 		await downloads.start();
-		expect(sent[0]).toEqual({ method: "Page.setDownloadBehavior", params: { behavior: "deny" } });
+		expect(sent.some(entry => entry.method.includes("setDownloadBehavior"))).toBe(false);
 		expect(sent.some(entry => entry.method === "OMP.armDownloads")).toBe(true);
-	});
-
-	it("fails closed when the relay tab cannot apply the download deny policy", async () => {
-		const page = {
-			mainFrame: () => ({
-				client: {
-					send: async () => {
-						throw new Error("Command not found");
-					},
-				},
-			}),
-			on: () => {},
-			off: () => {},
-		} as unknown as Page;
-		const connection = { send: async () => ({}), createSession: () => undefined, on: () => {}, off: () => {} };
-		const browser = { _connection: connection } as unknown as Browser;
-		const downloads = new DownloadManager(browser, page, "PAGEx.1", {
-			perTab: false,
-			relay: true,
-			denyDownloads: true,
-			notice: () => true,
-		});
-		await expect(downloads.start()).rejects.toThrow(/Cannot block downloads for this relay tab/);
 	});
 });
 
@@ -658,7 +633,7 @@ describe("vibe_browser ownership TOCTOU guards", () => {
 		const name = `vibe-toctou-open-${crypto.randomUUID()}`;
 		const fakeBrowser = fakeRelayBrowserHandle();
 		const acquire = spyOn(registry, "acquireBrowser").mockImplementation(async () => {
-			insertTab(name, fakeRelayTab(name, "ancestor-owner", { denyDownloads: true }));
+			insertTab(name, fakeRelayTab(name, "ancestor-owner"));
 			return fakeBrowser;
 		});
 		spyOn(probe, "relayExtensionNotice").mockResolvedValue(null);
@@ -695,7 +670,6 @@ describe("vibe_browser ownership TOCTOU guards", () => {
 		const tab = fakeRelayTab(name, "vibe-explorer-owner", {
 			worker,
 			pending: new Map(),
-			denyDownloads: true,
 		});
 		let frozenReads = 0;
 		Object.defineProperty(tab, "frozen", {
@@ -738,7 +712,6 @@ describe("vibe_browser ownership TOCTOU guards", () => {
 		const changing = fakeRelayTab(changingName, "vibe-explorer-owner", {
 			worker: changingWorker,
 			pending: new Map(),
-			denyDownloads: true,
 		});
 		let ownerReads = 0;
 		Object.defineProperty(changing, "ownerSessionId", {
@@ -754,5 +727,56 @@ describe("vibe_browser ownership TOCTOU guards", () => {
 		);
 		expect(changing.state).toBe("alive");
 		expect(changingWorker.terminate).not.toHaveBeenCalled();
+	});
+
+	it("reuses an Explorer's own relay tab without sending download behavior settings", async () => {
+		const session = makeSession();
+		const name = `vibe-own-reuse-${crypto.randomUUID()}`;
+		const fakeBrowser = fakeRelayBrowserHandle();
+		const handlers = new Set<(message: unknown) => void>();
+		const worker = {
+			mode: "inline" as const,
+			send: vi.fn((message: unknown) => {
+				if (!isRecord(message) || message.type !== "info") return;
+				for (const handler of handlers) {
+					handler({
+						type: "info",
+						id: message.id,
+						info: {
+							url: "https://example.test/reuse",
+							title: "Reuse",
+							viewport: { width: 800, height: 600 },
+							targetId: "target-own-reuse",
+						},
+					});
+				}
+			}),
+			onMessage: vi.fn((handler: (message: unknown) => void) => {
+				handlers.add(handler);
+				return () => handlers.delete(handler);
+			}),
+			onError: vi.fn(() => () => {}),
+			onExit: vi.fn(() => () => {}),
+			terminate: vi.fn(async () => {}),
+		};
+		const own = fakeRelayTab(name, "vibe-explorer-owner", {
+			browser: fakeBrowser,
+			worker,
+			pending: new Map(),
+			info: {
+				url: "https://example.test/reuse",
+				title: "Reuse",
+				viewport: { width: 800, height: 600 },
+				targetId: "target-own-reuse",
+			},
+		});
+		insertTab(name, own);
+		spyOn(registry, "acquireBrowser").mockResolvedValue(fakeBrowser);
+		spyOn(probe, "relayExtensionNotice").mockResolvedValue(null);
+		const tool = new VibeBrowserTool(session);
+		const result = await tool.execute("reuse", { action: "open", name });
+		expect(textContent(result)).toContain(`Reused tab "${name}"`);
+		expect(getTabsMapForTest().get(name)).toBe(own);
+		expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({ type: "info" }));
 	});
 });
