@@ -16,7 +16,11 @@ import {
 	VIBE_EXPLORER_MAX_TURNS,
 	VibeSessionRegistry,
 } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
-import { VIBE_PLAN_READONLY_TOOLS } from "@oh-my-pi/pi-coding-agent/vibe/worker-policy";
+import {
+	resolveVibeWorkerAccess,
+	VIBE_BROWSER_TOOL,
+	VIBE_PLAN_READONLY_TOOLS,
+} from "@oh-my-pi/pi-coding-agent/vibe/worker-policy";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 
 import { vibeParent } from "../helpers/Ucodingagen20";
@@ -264,7 +268,12 @@ describe("vibe director roles and reports", () => {
 		);
 		const planExplorer = await registry.spawn(planParent, { prompt: "plan-explore", role: "explorer" });
 		await awaitJob(manager, planExplorer.jobId);
-		expect(options.get(planExplorer.id)?.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		const planExplorerOptions = options.get(planExplorer.id)!;
+		expect(planExplorerOptions.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		expect(planExplorerOptions.vibeWorker?.browser).not.toBe(true);
+		expect(resolveVibeWorkerAccess(planExplorerOptions.vibeWorker!, {}, false).allowedTools).not.toContain(
+			VIBE_BROWSER_TOOL,
+		);
 
 		registry.setReadOnlyLock(scope, true, { reason: "compare" });
 		await expect(registry.spawn(parent, { prompt: "locked-builder", role: "builder" })).rejects.toThrow(
@@ -272,28 +281,44 @@ describe("vibe director roles and reports", () => {
 		);
 		const lockedExplorer = await registry.spawn(parent, { prompt: "locked-explore", role: "explorer" });
 		await awaitJob(manager, lockedExplorer.jobId);
-		expect(options.get(lockedExplorer.id)?.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		const lockedExplorerOptions = options.get(lockedExplorer.id)!;
+		expect(lockedExplorerOptions.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		expect(lockedExplorerOptions.vibeWorker?.browser).not.toBe(true);
+		expect(resolveVibeWorkerAccess(lockedExplorerOptions.vibeWorker!, {}, false).allowedTools).not.toContain(
+			VIBE_BROWSER_TOOL,
+		);
 		registry.setReadOnlyLock(scope, false);
 
 		const builder = await registry.spawn(parent, { prompt: "build-it", role: "builder" });
 		await awaitJob(manager, builder.jobId);
 		const builderOptions = options.get(builder.id)!;
 		expect(builderOptions.vibeWorker?.builtinTools).toBe("agent");
+		expect(builderOptions.vibeWorker?.browser).not.toBe(true);
 		expect(builderOptions.task).toContain("build-it");
 
 		const explorer = await registry.spawn(parent, { prompt: "explore-it", role: "explorer" });
 		await awaitJob(manager, explorer.jobId);
 		const explorerOptions = options.get(explorer.id)!;
 		expect(explorerOptions.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		expect(explorerOptions.vibeWorker?.browser).toBe(true);
+		expect(resolveVibeWorkerAccess(explorerOptions.vibeWorker!, {}, false).allowedTools).toContain(VIBE_BROWSER_TOOL);
 		expect(explorerOptions.task).toContain("explore-it");
+		expect(explorerOptions.task).toContain(VIBE_BROWSER_TOOL);
 
 		const reviewer = await registry.spawn(parent, { prompt: "review-it", role: "reviewer" });
 		await awaitJob(manager, reviewer.jobId);
-		expect(options.get(reviewer.id)?.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		const reviewerOptions = options.get(reviewer.id)!;
+		expect(reviewerOptions.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		expect(reviewerOptions.vibeWorker?.browser).not.toBe(true);
+		expect(resolveVibeWorkerAccess(reviewerOptions.vibeWorker!, {}, false).allowedTools).not.toContain(
+			VIBE_BROWSER_TOOL,
+		);
+		expect(reviewerOptions.task).not.toContain(VIBE_BROWSER_TOOL);
 
 		const legacy = await registry.spawn(parent, { prompt: "legacy prompt" });
 		await awaitJob(manager, legacy.jobId);
 		expect(options.get(legacy.id)?.vibeWorker?.builtinTools).toBe("agent");
+		expect(options.get(legacy.id)?.vibeWorker?.browser).not.toBe(true);
 		expect(options.get(legacy.id)?.task).toBe("legacy prompt");
 	});
 
@@ -341,6 +366,7 @@ describe("vibe director roles and reports", () => {
 		expect(outcome.mode).toBe("turn");
 		const rotatedOptions = await rotated.started;
 		expect(rotatedOptions.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		expect(rotatedOptions.vibeWorker?.browser).toBe(true);
 		expect(rotatedOptions.task).toContain("rotate-now");
 		expect(rotatedOptions.task).toContain("FACT-ALPHA");
 		expect(rotatedOptions.task).toContain("Parser drops trailing fields.");
@@ -417,6 +443,7 @@ describe("vibe director roles and reports", () => {
 		await awaitJob(manager, queuedExplorer.jobId);
 		const queuedOptions = await queuedRotation.started;
 		expect(queuedOptions.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+		expect(queuedOptions.vibeWorker?.browser).toBe(true);
 		expect(queuedOptions.task).toContain("queued-message");
 		expect(queuedOptions.task).toContain("FACT-QUEUED");
 		await queuedRotation.finish(structured("FACT-QUEUED rotated"));
@@ -431,6 +458,7 @@ describe("vibe director roles and reports", () => {
 		const spawned = await registry.spawn(parent, { prompt: "builder-own", role: "builder" });
 		const initialOptions = await initial.started;
 		expect(initialOptions.vibeWorker?.builtinTools).toBe("agent");
+		expect(initialOptions.vibeWorker?.browser).not.toBe(true);
 		AgentRegistry.global().register({
 			id: spawned.id,
 			displayName: spawned.id,
@@ -980,8 +1008,11 @@ describe("vibe director roles and reports", () => {
 			}
 			const byId = new Map(followUps.map(options => [options.id, options]));
 			expect(byId.get(explorer.id)?.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+			expect(byId.get(explorer.id)?.vibeWorker?.browser).toBe(true);
 			expect(byId.get(builder.id)?.vibeWorker?.builtinTools).toBe("agent");
+			expect(byId.get(builder.id)?.vibeWorker?.browser).not.toBe(true);
 			expect(byId.get(legacy.id)?.vibeWorker?.builtinTools).toBe("agent");
+			expect(byId.get(legacy.id)?.vibeWorker?.browser).not.toBe(true);
 
 			await registry.setStrategy(persistentParent, "swarm", { source: "command" });
 			followUps.length = 0;
@@ -997,7 +1028,9 @@ describe("vibe director roles and reports", () => {
 			await awaitJob(jobs, swarmBuilder.jobId!);
 			const swarmById = new Map(followUps.map(options => [options.id, options]));
 			expect(swarmById.get(explorer.id)?.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+			expect(swarmById.get(explorer.id)?.vibeWorker?.browser).toBe(true);
 			expect(swarmById.get(builder.id)?.vibeWorker?.builtinTools).toBe("agent");
+			expect(swarmById.get(builder.id)?.vibeWorker?.browser).not.toBe(true);
 
 			// Restart while locked: restored Builder must remain read-only, never widen.
 			VibeSessionRegistry.resetGlobalForTests();
@@ -1012,6 +1045,15 @@ describe("vibe director roles and reports", () => {
 			});
 			await awaitJob(jobs, lockedBuilder.jobId!);
 			expect(followUps[0]?.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+			expect(followUps[0]?.vibeWorker?.browser).not.toBe(true);
+
+			const lockedExplorer = await registry.send(persistentParent, {
+				session: explorer.id,
+				message: "locked-explorer-followup",
+			});
+			await awaitJob(jobs, lockedExplorer.jobId!);
+			expect(followUps[1]?.vibeWorker?.builtinTools).toEqual([...VIBE_PLAN_READONLY_TOOLS]);
+			expect(followUps[1]?.vibeWorker?.browser).not.toBe(true);
 		} finally {
 			await jobs.dispose({ timeoutMs: 100 });
 			await sessionManager.close();

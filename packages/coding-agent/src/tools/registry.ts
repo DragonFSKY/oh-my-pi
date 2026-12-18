@@ -58,6 +58,8 @@ import { AstEditTool } from "./ast-edit";
 import { AstGrepTool } from "./ast-grep";
 import { BashTool } from "./bash";
 import { type BuiltinToolName, type HiddenToolName, normalizeToolName, normalizeToolNames } from "./builtin-names";
+import { createVibeBrowserTool } from "./browser/vibe-tool";
+import { VIBE_BROWSER_TOOL } from "../vibe/worker-policy";
 import { type CheckpointState, CheckpointTool, type CompletedRewindState, RewindTool } from "./checkpoint";
 import { ContextNotesTool, NewContextTool } from "./context-notes";
 import { DebugTool } from "./debug";
@@ -677,6 +679,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
 	video_read: s => new VideoReadTool(s),
+	vibe_browser: s => (s.vibeWorkerGuard?.allowedTools.has(VIBE_BROWSER_TOOL) ? createVibeBrowserTool(s) : null),
 };
 
 export type ToolName = BuiltinToolName;

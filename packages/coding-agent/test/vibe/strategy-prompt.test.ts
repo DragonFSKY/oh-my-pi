@@ -41,4 +41,15 @@ describe("Vibe strategy prompt rendering", () => {
 		expect(text).toContain("read-only locked");
 		expect(text).toContain("Flow strategy:");
 	});
+
+	it("advertises Explorer browser investigation while withholding it under read-only locks", () => {
+		const director = renderVibeStrategyInstructions(state("director"));
+		expect(director).toContain("vibe_browser");
+		expect(director).toContain("ChromeRelay");
+		expect(director).toContain("Reviewer is workspace read-only and has no browser tool");
+
+		const locked = renderVibeStrategyInstructions(state("director", { readonly: true }));
+		expect(locked).toContain("read-only locked");
+		expect(locked).toContain("no `vibe_browser` or writes");
+	});
 });

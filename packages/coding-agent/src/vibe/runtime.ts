@@ -2575,7 +2575,8 @@ export class VibeSessionRegistry {
 		const state = this.#scopeState(scope);
 		// Explorer/Reviewer roles are always read-only, across restarts and strategy switches.
 		const roleReadonly = record.role === "explorer" || record.role === "reviewer";
-		const readonly = roleReadonly || state.readonly || session.getPlanModeState?.()?.enabled === true;
+		const planModeEnabled = session.getPlanModeState?.()?.enabled === true;
+		const readonly = roleReadonly || state.readonly || planModeEnabled;
 		const capabilities = this.#workerTags(scope);
 		const tools: CustomTool[] = createVibeWorkerTools({
 			registry: this,
@@ -2588,6 +2589,7 @@ export class VibeSessionRegistry {
 			builtinTools: readonly ? VIBE_PLAN_READONLY_TOOLS : "agent",
 			tools,
 			capabilities,
+			browser: record.role === "explorer" && !state.readonly && !planModeEnabled,
 		};
 	}
 

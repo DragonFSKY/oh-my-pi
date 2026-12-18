@@ -229,6 +229,49 @@ it("requires handoff when the live session has no Vibe worker guard", async () =
 	}
 }, 30_000);
 
+it("injects vibe_browser for an Explorer profile and requires handoff when it widens back in place", async () => {
+	const harness = createHarness();
+	try {
+		const access: VibeWorkerAccess = {
+			strategy: "director",
+			builtinTools: VIBE_PLAN_READONLY_TOOLS,
+			browser: true,
+		};
+		const first = await spawnWorker(harness, READONLY_AGENT, access);
+		expect(first.exitCode).toBe(0);
+		expect(harness.requests).toHaveLength(1);
+		expect(harness.requests[0]?.tools).toContain("vibe_browser");
+		expect(harness.requests[0]?.tools).not.toContain("write");
+		const beforeSession = currentSession();
+		expect(beforeSession.getToolByName("vibe_browser")).toBeDefined();
+
+		const second = await followUp(READONLY_AGENT, access);
+		expect(second.exitCode).toBe(0);
+		expect(second.output).toBe("second answer");
+		expect(currentSession()).toBe(beforeSession);
+		expect(harness.requests).toHaveLength(2);
+		expect(harness.requests[1]?.tools).toContain("vibe_browser");
+
+		const narrowed = await followUp(READONLY_AGENT, {
+			strategy: "director",
+			builtinTools: VIBE_PLAN_READONLY_TOOLS,
+		});
+		expect(narrowed.exitCode).toBe(0);
+		expect(currentSession()).toBe(beforeSession);
+		expect(harness.requests).toHaveLength(3);
+		expect(harness.requests[2]?.tools).not.toContain("vibe_browser");
+		expect(beforeSession.getEnabledToolNames()).not.toContain("vibe_browser");
+
+		const widened = followUp(READONLY_AGENT, access);
+		await expect(widened).rejects.toBeInstanceOf(VibeWorkerReprovisionRequiredError);
+		expect(currentSession()).toBe(beforeSession);
+		expect(beforeSession.getEnabledToolNames()).not.toContain("vibe_browser");
+		expect(harness.requests).toHaveLength(3);
+	} finally {
+		harness.authStorage.close();
+	}
+}, 30_000);
+
 it("shrinks to a registered guard-allowed subset in place and refuses to widen again", async () => {
 	const harness = createHarness();
 	try {

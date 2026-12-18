@@ -3,6 +3,7 @@ import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-
 import { VibeWorkerToolGuard } from "@oh-my-pi/pi-coding-agent/vibe/worker-guard";
 import {
 	resolveVibeWorkerAccess,
+	VIBE_BROWSER_TOOL,
 	VIBE_PLAN_READONLY_TOOLS,
 	validateVibeWorkerTools,
 } from "@oh-my-pi/pi-coding-agent/vibe/worker-policy";
@@ -38,8 +39,30 @@ describe("Vibe worker access profiles", () => {
 		expect(structured.allowedTools).toEqual(["read", "yield"]);
 	});
 
+	it("adds vibe_browser only for browser-enabled worker profiles and changes the access key", () => {
+		const explorer = resolveVibeWorkerAccess(
+			{ strategy: "director", builtinTools: VIBE_PLAN_READONLY_TOOLS, browser: true },
+			{},
+			false,
+		);
+		const plan = resolveVibeWorkerAccess({ strategy: "director", builtinTools: VIBE_PLAN_READONLY_TOOLS }, {}, false);
+		expect(explorer.planReadonly).toBe(true);
+		expect(explorer.browser).toBe(true);
+		expect(explorer.allowedTools).toEqual(["read", "grep", "glob", "web_search", VIBE_BROWSER_TOOL]);
+		expect(plan.browser).toBe(false);
+		expect(plan.allowedTools).toEqual(["read", "grep", "glob", "web_search"]);
+		expect(explorer.accessKey).not.toBe(plan.accessKey);
+
+		const structured = resolveVibeWorkerAccess(
+			{ strategy: "director", builtinTools: VIBE_PLAN_READONLY_TOOLS, browser: true },
+			{},
+			true,
+		);
+		expect(structured.allowedTools).toEqual(["read", "grep", "glob", "web_search", VIBE_BROWSER_TOOL, "yield"]);
+	});
+
 	it("rejects injected tools that shadow builtin or MCP tools", () => {
-		for (const name of ["write", "task", "mcp__server_tool", "yield"]) {
+		for (const name of ["write", "task", "mcp__server_tool", "yield", VIBE_BROWSER_TOOL]) {
 			const tool = { name } as CustomTool;
 			expect(() => validateVibeWorkerTools([tool])).toThrow();
 		}
@@ -62,6 +85,27 @@ describe("Vibe worker execution guard", () => {
 		expect(guard.denyReason("read", { path: "session://other" })).toContain("cross-scope");
 		expect(guard.denyReason("read", { paths: ["src/a.ts", "agent://worker-2"] })).toContain("cross-scope");
 		expect(guard.denyReason("bash", { command: "ls" })).toContain('denies tool "bash"');
+		expect(guard.denyReason(VIBE_BROWSER_TOOL, { action: "tabs" })).toContain(`denies tool "${VIBE_BROWSER_TOOL}"`);
+
+		const explorerGuard = new VibeWorkerToolGuard({
+			allowedTools: [VIBE_BROWSER_TOOL],
+			selfId: "worker-1",
+			strategy: "director",
+			accessKey: "director-browser",
+		});
+		expect(
+			explorerGuard.denyReason(VIBE_BROWSER_TOOL, {
+				action: "open",
+				name: "main",
+				url: "https://example.test",
+			}),
+		).toBeUndefined();
+		expect(
+			explorerGuard.denyReason(VIBE_BROWSER_TOOL, {
+				action: "call",
+				chain: [{ method: "goto", args: ["https://example.test"] }],
+			}),
+		).toBeUndefined();
 	});
 
 	it("blocks raw agent:// writes and edit patches targeting agent://", () => {

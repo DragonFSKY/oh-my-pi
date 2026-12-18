@@ -4,6 +4,9 @@ import { BUILTIN_TOOL_NAMES, normalizeToolNames } from "../tools/builtin-names";
 /** Native Plan read-only builtin set; also the Vibe Plan readonly worker profile. */
 export const VIBE_PLAN_READONLY_TOOLS = ["read", "grep", "glob", "web_search"] as const;
 
+/** Hidden browser tool granted only to a live Explorer outside Plan mode and read-only locks. */
+export const VIBE_BROWSER_TOOL = "vibe_browser";
+
 export type VibeWorkerCapability = "swarm-message" | "flow-task";
 
 /**
@@ -16,6 +19,8 @@ export interface VibeWorkerAccess {
 	builtinTools: readonly string[] | "agent";
 	tools?: readonly CustomTool[];
 	capabilities?: readonly VibeWorkerCapability[];
+	/** Enable the hidden ChromeRelay `vibe_browser` tool (Explorer only, outside Plan/readonly locks). */
+	browser?: boolean;
 }
 
 export interface ResolvedVibeWorkerAccess {
@@ -24,6 +29,7 @@ export interface ResolvedVibeWorkerAccess {
 	tools: CustomTool[];
 	allowedTools: string[];
 	planReadonly: boolean;
+	browser: boolean;
 	capabilities: VibeWorkerCapability[];
 	accessKey: string;
 }
@@ -59,7 +65,8 @@ export function validateVibeWorkerTools(tools: readonly CustomTool[]): void {
 			name === "yield" ||
 			name === "goal" ||
 			name === "think" ||
-			name === "video_read"
+			name === "video_read" ||
+			name === VIBE_BROWSER_TOOL
 		) {
 			throw new Error(`Vibe worker tool "${name}" cannot shadow a builtin tool.`);
 		}
@@ -86,12 +93,21 @@ export function resolveVibeWorkerAccess(
 	validateVibeWorkerTools(tools);
 	const builtins = resolveVibeWorkerBuiltinTools(access, agent);
 	const customNames = tools.map(tool => tool.name);
-	const allowedTools = [...new Set([...builtins, ...customNames, ...(structured ? ["yield"] : [])])];
+	const browser = access.browser === true;
+	const allowedTools = [
+		...new Set([
+			...builtins,
+			...customNames,
+			...(browser ? [VIBE_BROWSER_TOOL] : []),
+			...(structured ? ["yield"] : []),
+		]),
+	];
 	const capabilities = [...(access.capabilities ?? [])].sort();
 	const accessKey = JSON.stringify({
 		strategy: access.strategy,
 		builtins: [...builtins].sort(),
 		tools: [...customNames].sort(),
+		browser,
 		capabilities,
 	});
 	return {
@@ -100,6 +116,7 @@ export function resolveVibeWorkerAccess(
 		tools,
 		allowedTools,
 		planReadonly: isVibeWorkerPlanReadonly(access),
+		browser,
 		capabilities,
 		accessKey,
 	};

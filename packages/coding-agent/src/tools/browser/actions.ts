@@ -62,6 +62,7 @@ import {
 import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
 import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
+import { assertVibeBrowserHttpUrl, validateVibeBrowserChain } from "./vibe-browser-policy";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
@@ -70,7 +71,13 @@ import { ToolError } from "../tool-errors";
 import { toolResult } from "../tool-result";
 import { clampTimeout } from "../tool-timeouts";
 
-import { cfgBrowserHeadless, cfgBrowserIdleCloseSec, cfgBrowserWebKit, cfgBrowserWebKitPath } from "./settings";
+import {
+	cfgBrowserEnabled,
+	cfgBrowserHeadless,
+	cfgBrowserIdleCloseSec,
+	cfgBrowserWebKit,
+	cfgBrowserWebKitPath,
+} from "./settings";
 import { cfgToolsMaxTimeout } from "../settings";
 
 import {
@@ -136,6 +143,12 @@ const browserSchema = type({
 });
 
 export type BrowserParams = typeof browserSchema.infer;
+
+/** Options for {@link invokeBrowser}; `relayOnly` is the Vibe Explorer sandbox. */
+export interface InvokeBrowserOptions {
+	/** Drive only the user's Chrome through the omp relay, with no fallback, installs, or borrowed/persisted tabs. */
+	relayOnly?: boolean;
+}
 
 interface BrowserPreludeDetails {
 	meta?: OutputMeta;
@@ -264,6 +277,129 @@ function tabOwnerId(session: ToolSession): string | undefined {
 	return session.getEvalKernelOwnerId?.() ?? undefined;
 }
 
+const VIBE_BROWSER_ACTIONS: ReadonlySet<BrowserParams["action"]> = new Set(["open", "close", "tabs", "call"]);
+
+function relayOnlyOwnerId(session: ToolSession): string {
+	const ownerId = tabOwnerId(session);
+	if (!ownerId) {
+		throw new ToolError(
+			"vibe_browser requires a session-scoped browser owner identity; refusing to control browser tabs without one.",
+		);
+	}
+	return ownerId;
+}
+
+function isRelayOwnedTab(tab: TabSession, ownerId: string): boolean {
+	return (
+		tab.state === "alive" &&
+		tab.ownerSessionId === ownerId &&
+		tab.kindTag === "relay" &&
+		tab.persist !== true &&
+		tab.backend === "worker" &&
+		tab.ownsPage
+	);
+}
+
+function relayOwnedTabs(ownerId: string) {
+	return listTabs().filter(tabInfo => {
+		const tab = getTab(tabInfo.name);
+		return tab !== undefined && isRelayOwnedTab(tab, ownerId);
+	});
+}
+
+function relayOnlyTabError(name: string, verb: string): ToolError {
+	return new ToolError(
+		`vibe_browser may only ${verb} tab ${JSON.stringify(name)} that this session opened itself through the Chrome relay; it never borrows existing user or parent tabs.`,
+	);
+}
+
+function relayOnlyKindError(kind: BrowserKind): ToolError {
+	return new ToolError(
+		`vibe_browser drives only the user's Chrome through the omp ChromeRelay, but the browser resolved to ${describeKind(kind)}. Restore the relay (leave PI_BROWSER_RELAY unset or set it to 1, and run Chrome with the omp extension); vibe_browser never falls back to a managed browser.`,
+	);
+}
+
+function validateRelayOnlyRequest(session: ToolSession, params: BrowserParams): string {
+	if (!cfgBrowserEnabled.get(session.settings)) {
+		throw new ToolError(
+			"Browser use is disabled (browser.enabled=false). vibe_browser requires the omp ChromeRelay and never falls back to a managed browser.",
+		);
+	}
+	const selected = selectBrowserKind({ action: "open", app: "relay" }, session);
+	if (selected.kind !== "relay") throw relayOnlyKindError(selected);
+	if (!VIBE_BROWSER_ACTIONS.has(params.action)) {
+		throw new ToolError(`vibe_browser does not support action ${JSON.stringify(params.action)}.`);
+	}
+	if (params.app !== undefined && params.app !== "relay") {
+		throw new ToolError(
+			`vibe_browser always uses the omp ChromeRelay; app ${JSON.stringify(params.app)} is not allowed.`,
+		);
+	}
+	if (
+		params.action !== "open" &&
+		(params.url !== undefined || params.wait_until !== undefined || params.timeout !== undefined)
+	) {
+		throw new ToolError(`vibe_browser action "${params.action}" does not accept url, wait_until, or timeout.`);
+	}
+	if (params.action !== "call" && params.chain !== undefined) {
+		throw new ToolError(`vibe_browser action "${params.action}" does not accept chain.`);
+	}
+	if (params.action === "tabs" && params.name !== undefined) {
+		throw new ToolError('vibe_browser action "tabs" does not accept a tab name.');
+	}
+	if (
+		params.target !== undefined ||
+		params.argv !== undefined ||
+		params.viewport !== undefined ||
+		params.dialogs !== undefined ||
+		params.allowed_domains !== undefined ||
+		params.init_scripts !== undefined ||
+		params.downloads !== undefined ||
+		params.user_agent !== undefined ||
+		params.insecure !== undefined ||
+		params.headed !== undefined ||
+		params.persist !== undefined ||
+		params.all !== undefined ||
+		params.kill !== undefined ||
+		params.code !== undefined ||
+		params.fn !== undefined ||
+		params.args !== undefined ||
+		params.intent !== undefined ||
+		params.condition !== undefined ||
+		params.fill !== undefined ||
+		params.select !== undefined ||
+		params.threshold !== undefined ||
+		params.dry_run !== undefined ||
+		params.dialog !== undefined ||
+		params.button !== undefined ||
+		params.origin !== undefined
+	) {
+		throw new ToolError(
+			"vibe_browser does not accept app/target/argv/executable overrides, persistence, downloads, init scripts, dialogs, or other advanced browser options.",
+		);
+	}
+	const ownerId = relayOnlyOwnerId(session);
+	const name = params.name ?? DEFAULT_TAB_NAME;
+	if (params.action === "open") {
+		if (params.url !== undefined) assertVibeBrowserHttpUrl(params.url, "open url");
+		const held = getTab(name);
+		if (held && !isRelayOwnedTab(held, ownerId)) throw relayOnlyTabError(name, "reuse");
+	} else if (params.action === "close") {
+		const held = getTab(name);
+		if (held && !isRelayOwnedTab(held, ownerId)) throw relayOnlyTabError(name, "close");
+	} else if (params.action === "call") {
+		const held = getTab(name);
+		if (!held) {
+			throw new ToolError(
+				`vibe_browser can only call a tab it opened itself through the Chrome relay; tab ${JSON.stringify(name)} is not open. Use action "open" first.`,
+			);
+		}
+		if (!isRelayOwnedTab(held, ownerId)) throw relayOnlyTabError(name, "call");
+		validateVibeBrowserChain(params.chain);
+	}
+	return ownerId;
+}
+
 /**
  * Best-effort idle-close sweep for the calling session's owned headless
  * tabs. Never throws — callers detach it (`void`) so a slow reap cannot
@@ -289,6 +425,7 @@ export async function invokeBrowser(
 	session: ToolSession,
 	parameters: unknown,
 	context: EvalPreludeContext,
+	options?: InvokeBrowserOptions,
 ): Promise<AgentToolResult<unknown>> {
 	const parsed = browserSchema(withStringApp(parameters));
 	if (parsed instanceof type.errors) {
@@ -297,17 +434,19 @@ export async function invokeBrowser(
 
 	try {
 		throwIfAborted(context.signal);
+		const relayOnly = options?.relayOnly === true;
+		const relayOwner = relayOnly ? validateRelayOnlyRequest(session, parsed) : undefined;
 		const timeoutMs = browserCallTimeoutMs(session, parsed, context.cellTimeoutMs);
 		const name = parsed.name ?? DEFAULT_TAB_NAME;
 		const details: BrowserPreludeDetails = { action: parsed.action, name };
 
 		switch (parsed.action) {
 			case "open":
-				return await openBrowser(session, name, parsed, details, timeoutMs, context.signal);
+				return await openBrowser(session, name, parsed, details, timeoutMs, context.signal, relayOnly);
 			case "close":
 				return await closeBrowser(session, name, parsed, details, timeoutMs, context.signal);
 			case "tabs":
-				details.value = listTabs();
+				details.value = relayOwner === undefined ? listTabs() : relayOwnedTabs(relayOwner);
 				return toolResult(details).done();
 			case "targets":
 				return await listTargets(session, parsed, details, timeoutMs, context.signal);
@@ -418,14 +557,27 @@ async function openBrowser(
 	details: BrowserPreludeDetails,
 	timeoutMs: number,
 	signal?: AbortSignal,
+	relayOnly = false,
 ): Promise<AgentToolResult<unknown>> {
 	const opener = tabOpener(session);
+	const ownerId = relayOnly ? relayOnlyOwnerId(session) : undefined;
 	const held = getTab(name);
+	if (held && ownerId !== undefined && !isRelayOwnedTab(held, ownerId)) {
+		throw relayOnlyTabError(name, "reuse");
+	}
 	// Another agent's tab under the name is refused before an engine is installed or a browser discovered, and so is an
 	// ancestor's that the open would close to reopen.
 	if (held) claimTabName(held, opener, replacesTab(held, params) ? "replace" : "reuse");
-	const webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
-	const resolved = await resolveBrowserKind(params, session);
+	let webkitDownloadFailure: string | undefined;
+	let resolved: BrowserKind;
+	if (relayOnly) {
+		// Fail closed before any engine install or fallback: only the omp Chrome relay may serve Explorer.
+		resolved = await resolveBrowserKind(params, session);
+		if (resolved.kind !== "relay") throw relayOnlyKindError(resolved);
+	} else {
+		webkitDownloadFailure = await installWebKitForOpen(session, params, signal);
+		resolved = await resolveBrowserKind(params, session);
+	}
 	const autoTern = resolved.kind === "tern" && params.app !== "tern" && params.target === undefined;
 	const autoWebKit = params.app !== "webkit";
 	const existing = getTab(name);
@@ -507,7 +659,7 @@ async function openBrowser(
 		);
 		const remainingMs = Math.max(1, timeoutMs - (performance.now() - startedAt));
 		try {
-			return await openOnKind(session, opener, name, params, details, kind, remainingMs, notes, signal);
+			return await openOnKind(session, opener, name, params, details, kind, remainingMs, notes, signal, relayOnly);
 		} catch (error) {
 			if (signal?.aborted) throw error;
 			let next: BrowserKind;
@@ -688,12 +840,16 @@ async function openOnKind(
 	timeoutMs: number,
 	notes: readonly string[],
 	signal?: AbortSignal,
+	relayOnly = false,
 ): Promise<AgentToolResult<unknown>> {
+	if (relayOnly && kind.kind !== "relay") throw relayOnlyKindError(kind);
+	const ownerId = relayOnly ? relayOnlyOwnerId(session) : undefined;
 	const downloadsPath = params.downloads === undefined ? undefined : resolveToCwd(params.downloads, session.cwd);
 	details.browser = kind.kind;
 
 	const wslRelay = automaticWslRelay(kind, session);
 	const bound = getTab(name);
+	if (bound && ownerId !== undefined && !isRelayOwnedTab(bound, ownerId)) throw relayOnlyTabError(name, "reuse");
 	// Another agent's tab is refused here, with the name read: a WSL relay probe below would otherwise advise closing it.
 	if (bound) claimTabName(bound, opener, "reuse");
 	// A name bound to a non-relay browser cannot match whatever discovery finds: fail before discovering.
@@ -746,6 +902,7 @@ async function openOnKind(
 				cwd: session.cwd,
 				viewport: params.viewport ? puppeteerViewport(params.viewport) : undefined,
 				signal: openSignal,
+				...(relayOnly ? { restartRelay: false } : {}),
 			}),
 		);
 
