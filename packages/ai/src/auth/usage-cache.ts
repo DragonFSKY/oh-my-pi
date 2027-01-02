@@ -51,6 +51,8 @@ export type UsageRequestDescriptor = {
 };
 /** Forced-refresh markers active for one reports pass; used by UsageService. */
 export type ForcedUsageRefresh = { all: boolean; providers: Set<Provider> };
+/** A shared, per-report probe order. A refresh deletes it along with the report. */
+type ProbeOrder = { generation: string; started: number; settled: number };
 /** Cached value and its logical expiry; used by UsageService. */
 export type UsageCacheEntry<T> = { value: T; expiresAt: number; refreshNotBefore?: number };
 /**
@@ -235,6 +237,61 @@ export class UsageCache {
 	#bumpRefreshEpoch(provider: Provider | undefined): void {
 		if (provider === undefined) this.#allRefreshEpoch += 1;
 		else this.#refreshEpochs.set(provider, (this.#refreshEpochs.get(provider) ?? 0) + 1);
+	}
+
+	#atomic<T>(operation: () => T): T {
+		return this.#store.cacheTransaction ? this.#store.cacheTransaction(operation) : operation();
+	}
+
+	/**
+	 * Reserve a logical timestamp before fetching. Keep the order under the report
+	 * prefix so a refresh also fences a cold probe with no report to delete yet.
+	 * A new generation prevents an old response matching a reused sequence number.
+	 */
+	beginProbe(key: string): ProbeOrder | undefined {
+		const orderKey = `${key}:probe`;
+		try {
+			return this.#atomic(() => {
+				const order = this.get<ProbeOrder>(orderKey)?.value ?? {
+					generation: crypto.randomUUID(),
+					started: 0,
+					settled: 0,
+				};
+				order.started++;
+				this.set(orderKey, { value: order, expiresAt: Date.now() + USAGE_LAST_GOOD_RETENTION_MS });
+				return order;
+			});
+		} catch {
+			// A busy cache must not prevent a live quota lookup.
+			return undefined;
+		}
+	}
+
+	/** Only the cache decision and writes run under the lock, never the network probe. */
+	settleProbe(
+		key: string,
+		probe: ProbeOrder | undefined,
+		write: () => void,
+		observed = true,
+	): "written" | "superseded" | "unavailable" {
+		if (!probe) return "unavailable";
+		const orderKey = `${key}:probe`;
+		try {
+			return this.#atomic(() => {
+				const order = this.get<ProbeOrder>(orderKey)?.value;
+				if (order?.generation !== probe.generation || order.settled >= probe.started) return "superseded";
+				if (observed) {
+					order.settled = probe.started;
+					this.set(orderKey, { value: order, expiresAt: Date.now() + USAGE_LAST_GOOD_RETENTION_MS });
+					const failureKey = this.failureKey(key);
+					if (this.get(failureKey)) this.set(failureKey, { value: null, expiresAt: 0 });
+				}
+				write();
+				return "written";
+			});
+		} catch {
+			return "unavailable";
+		}
 	}
 
 	/** Failure cooldowns survive report invalidation and process restarts. */
@@ -449,6 +506,18 @@ export class UsageCache {
 		this.invalidate(provider, baseUrl, spentReset);
 	}
 
+	/** Stores without prefix deletion must retire the probe before clearing its report. */
+	#clearReport(key: string, provider: Provider, expiresAt: number): void {
+		if (!this.#usageProviders(provider)?.reportsUnmetered) {
+			this.set(key, { value: null, expiresAt });
+			return;
+		}
+		this.#atomic(() => {
+			this.set(`${key}:probe`, { value: null, expiresAt: 0 });
+			this.set(key, { value: null, expiresAt });
+		});
+	}
+
 	/**
 	 * Expire cached reports for a provider after its runtime usage implementation changes.
 	 * This keeps a newly installed extension provider from serving a built-in snapshot.
@@ -468,9 +537,7 @@ export class UsageCache {
 				}),
 			);
 		}
-		for (const cacheKey of cacheKeys) {
-			this.set(cacheKey, { value: null, expiresAt: expired });
-		}
+		for (const key of cacheKeys) this.#clearReport(key, provider, expired);
 	}
 
 	/**
@@ -513,10 +580,7 @@ export class UsageCache {
 				if (provider && request.provider !== provider) continue;
 				if (this.#usageProviders(request.provider)?.minRefreshIntervalMs) continue;
 				if (this.#holdRefresh(this.#endpointKey(request), now)) continue;
-				this.set(this.reportKey(request), {
-					value: null,
-					expiresAt: 0,
-				});
+				this.#clearReport(this.reportKey(request), request.provider, 0);
 			}
 		}
 		if (!this.#store.fetchUsageReports) this.markForceRefresh(provider);

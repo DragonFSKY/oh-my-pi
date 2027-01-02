@@ -548,6 +548,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#getCacheStmt: Statement;
 	#getCacheIncludingExpiredStmt: Statement;
 	#upsertCacheStmt: Statement;
+	#inCacheTransaction = false;
 	#deleteCachePrefixStmt: Statement;
 	#deleteCachePrefixExceptStmt: Statement;
 	#listCacheKeysStmt: Statement;
@@ -2203,12 +2204,24 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	cacheTransaction<T>(operation: () => T): T {
+		// A failed cache write must roll back its ordering marker as well.
+		const nested = this.#inCacheTransaction;
+		this.#inCacheTransaction = true;
+		try {
+			return this.#db.transaction(operation).immediate();
+		} finally {
+			this.#inCacheTransaction = nested;
+		}
+	}
+
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null {
 		try {
 			const stmt = options?.includeExpired === true ? this.#getCacheIncludingExpiredStmt : this.#getCacheStmt;
 			const row = stmt.get(key) as { value?: string } | undefined;
 			return row?.value ?? null;
-		} catch {
+		} catch (error) {
+			if (this.#inCacheTransaction) throw error;
 			return null;
 		}
 	}
@@ -2216,8 +2229,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	setCache(key: string, value: string, expiresAtSec: number): void {
 		try {
 			this.#upsertCacheStmt.run(key, value, expiresAtSec);
-		} catch {
-			// Ignore cache set failures
+		} catch (error) {
+			if (this.#inCacheTransaction) throw error;
 		}
 	}
 

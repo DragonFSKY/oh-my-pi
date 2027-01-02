@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- `/usage` and the status line no longer show stale quota when Kimi Code reports that an account has no active plan ([#25405](https://github.com/can1357/oh-my-pi/pull/25405) by [@DragonFSKY](https://github.com/DragonFSKY)).
 - API keys blocked by a usage limit, such as Z.AI and Zhipu Coding Plan keys, are used again as soon as live usage shows quota, instead of waiting out the block
 - Z.AI accounts whose usage shows only a 5-hour window stay blocked when the limit they hit lasts longer than that
 - Fixed replies appearing twice when a Responses host finishes its reasoning after the reply text, as Command Code does for DeepSeek V4.1 Flash with thinking on ([#24933](https://github.com/can1357/oh-my-pi/issues/24933)).

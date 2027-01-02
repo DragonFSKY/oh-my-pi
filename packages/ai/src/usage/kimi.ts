@@ -267,6 +267,7 @@ function parseUsagePayload(payload: unknown, nowMs: number): { rows: KimiUsageRo
 function createKimiUsageProvider(id: string): UsageProvider {
 	return {
 		id,
+		reportsUnmetered: true,
 		supports(params: UsageFetchParams): boolean {
 			if (params.provider !== id) return false;
 			// `/coding/v1/usages` also accepts a subscription API key
@@ -306,9 +307,10 @@ function createKimiUsageProvider(id: string): UsageProvider {
 			}
 			const baseUrl = (params.baseUrl?.trim() || envBase || managedBase).replace(/\/+$/, "");
 			const url = buildUsageUrl(baseUrl);
+			let response: Response;
 			let payload: unknown;
 			try {
-				const response = await ctx.fetch(url, {
+				response = await ctx.fetch(url, {
 					headers: {
 						...getKimiCommonHeaders(),
 						Authorization: `Bearer ${accessToken}`,
@@ -329,6 +331,7 @@ function createKimiUsageProvider(id: string): UsageProvider {
 			if (!parsed || parsed.rows.length === 0) {
 				// `{}` is Kimi's answer for an account without a Kimi Code plan: nothing to meter.
 				if (isRecord(payload) && Object.keys(payload).length === 0) {
+					if (response.status === 200) ctx.onUnmetered?.();
 					ctx.logger?.debug("Kimi account has no Kimi Code plan to meter", { provider: params.provider });
 					return null;
 				}

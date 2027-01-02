@@ -15,8 +15,10 @@ import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usa
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
+import { kimiUsageProvider } from "@oh-my-pi/pi-ai/usage/kimi";
 import { stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const claude = claudeUsage.claudeUsageProvider;
 
@@ -208,7 +210,7 @@ function usageHeaders(fiveHour: string, sevenDay: string, sevenDayModelScoped?: 
 }
 
 /** `usageFetch` stub answering every request through `route`. */
-function routedFetch(route: (url: URL) => Response): typeof fetch {
+function routedFetch(route: (url: URL) => Response | Promise<Response>): typeof fetch {
 	const handler = async (input: string | URL | Request) =>
 		route(new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url));
 	return handler as unknown as typeof fetch;
@@ -231,6 +233,81 @@ function sourcedProvider(source: string, cacheVersion: number | undefined) {
 const claudeUsageBody = { five_hour: { utilization: 25, resets_at: "2099-09-23T00:00:00Z" } };
 
 describe("AuthStorage usage cache: last-good failure fallback", () => {
+	it("keeps Kimi quota through an outage but clears it when the account has no plan", async () => {
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const quota = (used: number) => Response.json({ usage: { limit: 100, used, remaining: 100 - used } });
+		const responses = [quota(28), new Response(null, { status: 503 }), Response.json({}), quota(64)];
+		const usageFetch = routedFetch(() => responses.shift()!);
+		const { storage } = await setup({ provider: kimiUsageProvider, usageFetch }, [
+			apiKeyRow(1, "kimi-code", "kimi-key"),
+		]);
+		const weeklyUsed = async () =>
+			(await firstReport(storage)).limits.find(limit => limit.window?.id === "7d")?.amount.used;
+
+		expect(await weeklyUsed()).toBe(28);
+		now += 6 * 60_000;
+		expect(await weeklyUsed()).toBe(28);
+		now += 60_000;
+		expect(await storage.usage.reports()).toEqual([]);
+
+		// An ordinary read reuses the empty result, but Refresh after subscribing must recheck.
+		now += 1_000;
+		expect(await storage.usage.reports()).toEqual([]);
+		await storage.usage.invalidate("kimi-code");
+		expect(await weeklyUsed()).toBe(64);
+	});
+
+	it.each(["refresh", "new plan", "no plan", "unrelated refresh"])(
+		"orders Kimi probes across SQLite connections: %s",
+		async action => {
+			await using dir = await TempDir.create("kimi-usage-");
+			const db = dir.join("agent.db");
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<Response>();
+			const quota = (used: number) => Response.json({ usage: { limit: 100, used, remaining: 100 - used } });
+			const provider = kimiUsageProvider;
+			let calls = 0;
+			const usageFetch = routedFetch(() => {
+				if (++calls === 1) return quota(28);
+				if (calls === 2) {
+					started.resolve();
+					return release.promise;
+				}
+				if (action === "no plan") return Response.json({});
+				if (action === "unrelated refresh") return new Response(null, { status: 503 });
+				return quota(7);
+			});
+			const store = new SqliteAuthCredentialStore(new Database(db));
+			await store.saveApiKey(provider.id, "kimi-key");
+			const a = await open(store, { provider, usageFetch });
+			const b = await open(new SqliteAuthCredentialStore(new Database(db)), { provider, usageFetch });
+			try {
+				expect((await firstReport(a)).limits[0]?.amount.used).toBe(28);
+				now += 6 * 60_000;
+				const pending = a.usage.reports();
+				await started.promise;
+				// Do not advance the clock: both probes can start in the same millisecond.
+				if (action === "refresh") await b.usage.invalidate(provider.id);
+				else if (action === "unrelated refresh") await a.usage.invalidate("anthropic");
+				else if (action === "no plan") expect(await b.usage.reports()).toEqual([]);
+				else expect((await firstReport(b)).limits[0]?.amount.used).toBe(7);
+
+				release.resolve(action === "no plan" ? quota(28) : Response.json({}));
+				await pending;
+				if (action === "unrelated refresh") now += 15_000;
+				if (action === "no plan" || action === "unrelated refresh") expect(await b.usage.reports()).toEqual([]);
+				else expect((await firstReport(b)).limits[0]?.amount.used).toBe(7);
+				expect(calls).toBe(3);
+			} finally {
+				close(a);
+				close(b);
+			}
+		},
+	);
+
 	it("backs off after a cold failure, replays cached success, serves last-good through a failure, then retries", async () => {
 		const { store, storage } = await setup();
 		const fetchSpy = stubClaude(null, makeReport("a@example.com"), null, makeReport("a@example.com"));

@@ -95,6 +95,8 @@ export interface CredentialRowStore {
 
 /** Persistent key/value cache shared by credential services. */
 export interface CredentialCacheStore {
+	/** Serialize a synchronous cache read/modify/write against other connections. */
+	cacheTransaction?<T>(operation: () => T): T;
 	getCache(key: string, options?: { includeExpired?: boolean }): string | null;
 	setCache(key: string, value: string, expiresAtSec: number): void;
 	/** Drop all cache rows whose keys start with `prefix`, sparing keys that start with any of `except`. */

@@ -529,6 +529,8 @@ export interface UsageFetchContext {
 	retryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	/** Report an endpoint-wide 429 and the server's `Retry-After`, so every account on the endpoint backs off. */
 	onRateLimit?: (retryAfter: string | null) => void;
+	/** Call before returning null when the endpoint confirms there is no plan to meter. */
+	onUnmetered?: () => void;
 	/**
 	 * Last report cached for this exact credential cache key, when one exists.
 	 * Lets a fetcher keep a field it could not re-read this time (a failed
@@ -542,6 +544,8 @@ export interface UsageProvider {
 	id: Provider;
 	/** Bump to retire cached reports of an older shape during last-good retention. */
 	cacheVersion?: number;
+	/** Order metered and unmetered observations across sessions sharing the cache. */
+	reportsUnmetered?: boolean;
 	/** Minimum time between successful usage queries for the same account. */
 	minRefreshIntervalMs?: number;
 	/** Only probe on user actions or after turns, never on idle polls or during credential selection. */
